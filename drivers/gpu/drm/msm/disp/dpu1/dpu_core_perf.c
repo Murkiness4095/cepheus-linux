@@ -511,5 +511,9 @@ int dpu_core_perf_init(struct dpu_core_perf *perf,
 	perf->perf_cfg = perf_cfg;
 	perf->max_core_clk_rate = max_core_clk_rate;
 
+	/* 这台机器的自动带宽估算偏低（XR30/UBWC framebuffer + 窄 vblank），
+	 * 默认就按最大 core clk 与 BW vote 跑，避免 DSI FIFO 下溢导致下半屏花屏。 */
+	perf->perf_tune.mode = DPU_PERF_MODE_MINIMUM;
+
 	return 0;
 }

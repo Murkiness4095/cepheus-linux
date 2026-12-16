@@ -727,6 +727,15 @@ config DRM_PANEL_SAMSUNG_AMS581VF01
 	  Say Y or M here if you want to enable support for the
 	  Samsung AMS581VF01 FHD Plus (2340x1080@60Hz) CMD mode panel.
 
+config DRM_PANEL_SAMSUNG_EA8076
+	 tristate "Samsung EA8076 AMOLED panel (Xiaomi Mi 9)"
+	 depends on OF
+	 depends on DRM_MIPI_DSI
+	 depends on BACKLIGHT_CLASS_DEVICE
+	 help
+	   Say Y here if you want to enable support for Samsung EA8076
+	   AMOLED panel found in Xiaomi Mi 9.
+
 config DRM_PANEL_SAMSUNG_AMS639RQ08
 	tristate "Samsung AMS639RQ08 panel"
 	depends on OF

@@ -39,6 +39,8 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
 	struct pmic_typec *tcpm;
 	struct device *dev = &pdev->dev;
 	struct device_node *np = dev->of_node;
+
+	dev_err(dev, "DBG probe enter\n");
 	const struct pmic_typec_resources *res;
 	struct regmap *regmap;
 	struct auxiliary_device *bridge_dev;
@@ -63,11 +65,14 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
 	}
 
 	ret = of_property_read_u32_index(np, "reg", 0, &base);
-	if (ret)
+	if (ret) {
+		dev_err(dev, "DBG reg[0] read failed %d\n", ret);
 		return ret;
+	}
 
 	ret = qcom_pmic_typec_port_probe(pdev, tcpm,
 					 res->port_res, regmap, base);
+	if (ret) dev_err(dev, "DBG port_probe failed %d\n", ret); /*DBG port_probe*/
 	if (ret)
 		return ret;
 
@@ -78,6 +83,7 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
 
 		ret = qcom_pmic_typec_pdphy_probe(pdev, tcpm,
 						  res->pdphy_res, regmap, base);
+	if (ret) dev_err(dev, "DBG pdphy_probe failed %d\n", ret); /*DBG pdphy_probe*/
 		if (ret)
 			return ret;
 	} else {
@@ -89,8 +95,11 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, tcpm);
 
 	tcpm->tcpc.fwnode = device_get_named_child_node(tcpm->dev, "connector");
-	if (!tcpm->tcpc.fwnode)
+	if (!tcpm->tcpc.fwnode) {
+		dev_err(dev, "DBG no connector child\n");
 		return -EINVAL;
+	}
+	dev_err(dev, "DBG connector ok\n");
 
 	bridge_dev = devm_drm_dp_hpd_bridge_alloc(tcpm->dev, to_of_node(tcpm->tcpc.fwnode));
 	if (IS_ERR(bridge_dev)) {
@@ -99,16 +108,19 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
 	}
 
 	tcpm->tcpm_port = tcpm_register_port(tcpm->dev, &tcpm->tcpc);
+	if (ret) dev_err(dev, "DBG tcpm_register failed %d\n", ret); /*DBG tcpm_register*/
 	if (IS_ERR(tcpm->tcpm_port)) {
 		ret = PTR_ERR(tcpm->tcpm_port);
 		goto fwnode_remove;
 	}
 
 	ret = tcpm->port_start(tcpm, tcpm->tcpm_port);
+	if (ret) dev_err(dev, "DBG port_start failed %d\n", ret); /*DBG port_start*/
 	if (ret)
 		goto port_unregister;
 
 	ret = tcpm->pdphy_start(tcpm, tcpm->tcpm_port);
+	if (ret) dev_err(dev, "DBG pdphy_start failed %d\n", ret); /*DBG pdphy_start*/
 	if (ret)
 		goto port_stop;
 

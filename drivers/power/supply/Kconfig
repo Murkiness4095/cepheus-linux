@@ -208,6 +208,14 @@ config BATTERY_PMU
 	  Say Y here to expose battery information on Apple machines
 	  through the generic battery class.
 
+config BATTERY_QCOM_FG
+	tristate "Qualcomm SPMI PMIC fuel gauge"
+	depends on MFD_SPMI_PMIC
+	depends on IIO
+	help
+	  Say Y here to enable support for the Qualcomm PMIC fuel gauge
+	  (PM8150B and similar), reporting battery capacity and voltage.
+
 config BATTERY_QCOM_BATTMGR
 	tristate "Qualcomm PMIC GLINK battery manager support"
 	depends on QCOM_PMIC_GLINK
@@ -1131,5 +1139,12 @@ config FUEL_GAUGE_MM8013
 	  It enables the monitoring of many battery parameters, including
 	  the state of charge, temperature, cycle count, actual and design
 	  capacity, etc.
+
+
+config CHARGER_IDTP9220
+	bool "IDT P9220 wireless charger"
+	depends on I2C
+	help
+	  IDT P9220 wireless charging receiver (Xiaomi Mi 9).
 
 endif # POWER_SUPPLY

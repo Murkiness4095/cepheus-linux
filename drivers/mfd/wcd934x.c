@@ -253,9 +253,20 @@ static int wcd934x_slim_probe(struct slim_device *sdev)
 	usleep_range(600, 650);
 	reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(reset_gpio)) {
-		ret = dev_err_probe(dev, PTR_ERR(reset_gpio),
-				    "Failed to get reset gpio\n");
-		goto err_disable_regulators;
+		/*
+		 * 本地改动（潮水）：codec 的 SYS_RST_N（gpio143）必须在 SLIMbus
+		 * 枚举之前就是高电平，所以 DT 把这条脚交给 pinctrl 的 default
+		 * 状态一直拉高。于是这里申请 gpiod 会拿到 -EBUSY —— 复位早就放
+		 * 开了，不复位也能跑，直接跳过即可。
+		 */
+		if (PTR_ERR(reset_gpio) == -EBUSY) {
+			dev_info(dev, "reset gpio busy (pinctrl owns it), skip\n");
+			reset_gpio = NULL;
+		} else {
+			ret = dev_err_probe(dev, PTR_ERR(reset_gpio),
+					    "Failed to get reset gpio\n");
+			goto err_disable_regulators;
+		}
 	}
 	msleep(20);
 	gpiod_set_value(reset_gpio, 1);
@@ -263,6 +274,15 @@ static int wcd934x_slim_probe(struct slim_device *sdev)
 
 	ddata->dev = dev;
 	dev_set_drvdata(dev, ddata);
+
+	/*
+	 * 本地改动（潮水）：枚举在这一驱动绑定之前就完成了，SLIMbus core 早已把
+	 * 本设备标成 SLIM_DEVICE_STATUS_UP；随后 slim_device_probe() 里那次
+	 * update_status(UP) 因为状态没变被直接吞掉，device_status() 回调永不触发，
+	 * codec 也就永远 bring-up 不起来。这里强制压回 DOWN，让紧接着的 UP
+	 * 通知真的走一趟。
+	 */
+	sdev->status = SLIM_DEVICE_STATUS_DOWN;
 
 	return 0;
 

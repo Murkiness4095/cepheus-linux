@@ -106,6 +106,17 @@ struct ngd_reg_offset_data {
 	u32 offset, size;
 };
 
+static bool no_reg;
+static bool dry;
+static bool force_up;
+static bool noirq;
+static bool bamread;
+module_param(noirq, bool, 0644);
+module_param(bamread, bool, 0644);
+module_param(force_up, bool, 0644);
+module_param(dry, bool, 0644);
+module_param(no_reg, bool, 0644);
+
 static const struct ngd_reg_offset_data ngd_v1_5_offset_info = {
 	.offset = 0x1000,
 	.size = 0x1000,
@@ -168,6 +179,7 @@ struct qcom_slim_ngd_ctrl {
 	void *notifier;
 	struct pdr_handle *pdr;
 	enum qcom_slim_ngd_state state;
+	bool registered;
 	dma_addr_t rx_phys_base;
 	dma_addr_t tx_phys_base;
 	void *rx_base;
@@ -377,6 +389,8 @@ static int qcom_slim_qmi_send_select_inst_req(struct qcom_slim_ngd_ctrl *ctrl,
 	if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
 		dev_err(ctrl->dev, "QMI request failed 0x%x\n",
 			resp.resp.result);
+		pr_info("DBGSLIM: select 返回 result=%u error=%u\n",
+			resp.resp.result, resp.resp.error);
 		return -EREMOTEIO;
 	}
 
@@ -607,6 +621,9 @@ static void qcom_slim_ngd_rx(struct qcom_slim_ngd_ctrl *ctrl, u8 *buf)
 	len = SLIM_HEADER_GET_RL(buf[0]);
 	mc = SLIM_HEADER_GET_MC(buf[1]);
 
+	pr_info("DBGSLIM: rx mt=%#x mc=%#x len=%d la=%#x bytes=%*ph\n",
+		mt, mc, len, buf[3], min_t(int, len, 12), &buf[2]);
+
 	if (mc == SLIM_USR_MC_MASTER_CAPABILITY &&
 		mt == SLIM_MSG_MT_SRC_REFERRED_USER)
 		queue_work(ctrl->mwq, &ctrl->m_work);
@@ -666,7 +683,9 @@ static int qcom_slim_ngd_post_rx_msgq(struct qcom_slim_ngd_ctrl *ctrl)
 		desc->desc->callback_param = desc;
 		desc->desc->cookie = dmaengine_submit(desc->desc);
 	}
+	pr_info("DBGSLIM: rx msgq prep/submit 完成，准备 issue_pending\n");
 	dma_async_issue_pending(ctrl->dma_rx_channel);
+	pr_info("DBGSLIM: rx msgq issue_pending 返回\n");
 
 	return 0;
 }
@@ -684,6 +703,7 @@ static int qcom_slim_ngd_init_rx_msgq(struct qcom_slim_ngd_ctrl *ctrl)
 		return ret;
 	}
 
+	pr_info("DBGSLIM: rx 通道拿到\n");
 	size = QCOM_SLIM_NGD_DESC_NUM * SLIM_MSGQ_BUF_LEN;
 	ctrl->rx_base = dma_alloc_coherent(dev, size, &ctrl->rx_phys_base,
 					   GFP_KERNEL);
@@ -722,6 +742,7 @@ static int qcom_slim_ngd_init_tx_msgq(struct qcom_slim_ngd_ctrl *ctrl)
 		return ret;
 	}
 
+	pr_info("DBGSLIM: tx 通道拿到\n");
 	size = ((QCOM_SLIM_NGD_DESC_NUM + 1) * SLIM_MSGQ_BUF_LEN);
 	ctrl->tx_base = dma_alloc_coherent(dev, size, &ctrl->tx_phys_base,
 					   GFP_KERNEL);
@@ -764,6 +785,7 @@ static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
 	void __iomem *base = ctrl->ngd->base;
 	u32 stat;
 
+	pr_info_ratelimited("DBGSLIM: 中断进来 irq=%d\n", irq);
 	if (pm_runtime_suspended(ctrl->ctrl.dev)) {
 		dev_warn_once(ctrl->dev, "Interrupt received while suspended\n");
 		return IRQ_NONE;
@@ -1118,13 +1140,18 @@ static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
 	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
 	if (ret) {
 		slim_free_txn_tid(ctrl, &txn);
+		pr_info("DBGSLIM: ADDR_QUERY 传输失败 ret=%d\n", ret);
 		return ret;
 	}
 
-	if (!memcmp(rbuf, failed_ea, 6))
+	pr_info("DBGSLIM: ADDR_QUERY ea=%*ph rbuf=%*ph\n", 6, (u8 *)ea, 10, rbuf);
+	if (!memcmp(rbuf, failed_ea, 6)) {
+		pr_info("DBGSLIM: 管理器回了个空地址\n");
 		return -ENXIO;
+	}
 
 	*laddr = rbuf[6];
+	pr_info("DBGSLIM: 管理器给的 LA = %#x\n", *laddr);
 
 	return ret;
 }
@@ -1151,8 +1178,11 @@ static void qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
 	u32 cfg = readl_relaxed(ctrl->ngd->base);
 
 	if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN ||
-		ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP)
+	    ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP) {
+		pr_info("DBGSLIM: setup 要 init_dma 了（会碰 BAM）\n");
 		qcom_slim_ngd_init_dma(ctrl);
+		pr_info("DBGSLIM: setup init_dma 返回\n");
+	}
 
 	/* By default enable message queues */
 	cfg |= NGD_CFG_RX_MSGQ_EN;
@@ -1162,11 +1192,14 @@ static void qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
 	if (!(cfg & NGD_CFG_ENABLE))
 		cfg |= NGD_CFG_ENABLE;
 
+	pr_info("DBGSLIM: 准备写 NGD_CFG = %#x\n", cfg);
 	writel_relaxed(cfg, ctrl->ngd->base);
+	pr_info("DBGSLIM: 写 NGD_CFG 成功，回读 %#x\n", readl_relaxed(ctrl->ngd->base));
 }
 
 static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 {
+	pr_info("DBGSLIM: power_up 进入（要碰寄存器了）\n");
 	enum qcom_slim_ngd_state cur_state = ctrl->state;
 	struct qcom_slim_ngd *ngd = ctrl->ngd;
 	u32 laddr, rx_msgq;
@@ -1182,6 +1215,7 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 	if (ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP ||
 		ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN) {
 		ret = qcom_slim_qmi_power_request(ctrl, true);
+		pr_info("DBGSLIM: QMI power_request 返回 %d\n", ret);
 		if (ret) {
 			dev_err(ctrl->dev, "SLIM QMI power request failed:%d\n",
 					ret);
@@ -1189,11 +1223,60 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 		}
 	}
 
+	if (no_reg) {
+		pr_info("DBGSLIM: no_reg=1，QMI 已发完，只读不写：core=%#x ngd=%#x\n",
+			readl_relaxed(ctrl->base), readl_relaxed(ngd->base + NGD_STATUS));
+		return 0;
+	}
+
+	/*
+	 * ADSP 收到 power request 后不是立刻把 SLIMbus 的时钟打开：
+	 * 马上读寄存器会得到 0（或垃圾），此时写寄存器会把 AXI 桥卡死、
+	 * 整机静默。所以在碰写之前先等版本寄存器变成有意义的值。
+	 */
+	{
+		u32 v = 0;
+		int i;
+
+		for (i = 0; i < 400; i++) {
+			v = readl_relaxed(ctrl->base);
+			if ((v >> 16) >= 1)
+				break;
+			if (i == 0 || i % 100 == 0)
+				pr_info("DBGSLIM: 等时钟中 core=%#x (%d ms)\n", v, i * 5);
+			msleep(5);
+		}
+		if ((v >> 16) < 1) {
+			pr_info("DBGSLIM: 等了 %d ms 还是没时钟(core=%#x)，不再写寄存器\n",
+				i * 5, v);
+			return -ETIMEDOUT;
+		}
+		pr_info("DBGSLIM: 时钟到了 core=%#x，等了 %d ms\n", v, i * 5);
+	}
+
+	if (bamread) {
+		void __iomem *b = ioremap(0x17184000, 0x1000);
+		pr_info("DBGSLIM: BAM ioremap = %px\n", b);
+		if (b) {
+			pr_info("DBGSLIM: BAM 0x00 = %#x\n", readl_relaxed(b + 0x00));
+			pr_info("DBGSLIM: BAM 0x04 = %#x\n", readl_relaxed(b + 0x04));
+			pr_info("DBGSLIM: BAM 0x08 = %#x\n", readl_relaxed(b + 0x08));
+			pr_info("DBGSLIM: BAM 0x8000 = %#x\n", readl_relaxed(b + 0x8000));
+			iounmap(b);
+		}
+		pr_info("DBGSLIM: BAM 只读探测完，不下发 DMA，退出\n");
+		return -EINVAL;
+	}
+
 	ctrl->ver = readl_relaxed(ctrl->base);
 	/* Version info in 16 MSbits */
 	ctrl->ver >>= 16;
 
+	pr_info("DBGSLIM: ngd->base 偏移 = %#lx\n", (unsigned long)(ngd->base - ctrl->base));
+	pr_info("DBGSLIM: 准备读 NGD_STATUS(%#lx)\n",
+		(unsigned long)(ngd->base + NGD_STATUS - ctrl->base));
 	laddr = readl_relaxed(ngd->base + NGD_STATUS);
+	pr_info("DBGSLIM: NGD_STATUS = %#x (LADDR 位=%d)\n", laddr, !!(laddr & NGD_LADDR));
 	if (laddr & NGD_LADDR) {
 		/*
 		 * external MDM restart case where ADSP itself was active framer
@@ -1213,12 +1296,23 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 	 */
 	reinit_completion(&ctrl->reconf);
 
-	writel_relaxed(DEF_NGD_INT_MASK, ngd->base + NGD_INT_EN);
-	rx_msgq = readl_relaxed(ngd->base + NGD_RX_MSGQ_CFG);
+	if (dry) {
+		pr_info("DBGSLIM: dry=1，到此为止，不写。NGD_CFG=%#x RX_MSGQ_CFG=%#x\n",
+			readl_relaxed(ngd->base), readl_relaxed(ngd->base + NGD_RX_MSGQ_CFG));
+		return -EINVAL;
+	}
 
+	pr_info("DBGSLIM: 准备写 NGD_INT_EN = %#x\n", DEF_NGD_INT_MASK);
+	writel_relaxed(DEF_NGD_INT_MASK, ngd->base + NGD_INT_EN);
+	pr_info("DBGSLIM: 写 NGD_INT_EN 成功，回读 %#x\n",
+		readl_relaxed(ngd->base + NGD_INT_EN));
+	rx_msgq = readl_relaxed(ngd->base + NGD_RX_MSGQ_CFG);
+	pr_info("DBGSLIM: RX_MSGQ_CFG 读到 %#x，准备写回\n", rx_msgq);
 	writel_relaxed(rx_msgq|SLIM_RX_MSGQ_TIMEOUT_VAL,
 				ngd->base + NGD_RX_MSGQ_CFG);
+	pr_info("DBGSLIM: RX_MSGQ_CFG 写回成功，准备 setup\n");
 	qcom_slim_ngd_setup(ctrl);
+	pr_info("DBGSLIM: setup 完成，等 capability 交换\n");
 
 	time_left = wait_for_completion_timeout(&ctrl->reconf, HZ);
 	if (!time_left) {
@@ -1229,20 +1323,27 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 	return 0;
 }
 
+static int qcom_slim_ngd_up_one(struct device *dev, void *data)
+{
+	struct qcom_slim_ngd_ctrl *ctrl = data;
+	struct slim_device *sbdev = to_slim_device(dev);
+
+	if (sbdev->ctrl != &ctrl->ctrl)
+		return 0;
+	if (!sbdev->dev.of_node)
+		return 0;
+
+	pr_info("DBGSLIM: 给 %s 要逻辑地址\n", dev_name(&sbdev->dev));
+	if (slim_get_logical_addr(sbdev))
+		pr_info("DBGSLIM: %s 拿地址失败\n", dev_name(&sbdev->dev));
+
+	return 0;
+}
+
 static void qcom_slim_ngd_notify_slaves(struct qcom_slim_ngd_ctrl *ctrl)
 {
-	struct slim_device *sbdev;
-	struct device_node *node;
-
-	for_each_child_of_node(ctrl->ngd->pdev->dev.of_node, node) {
-		sbdev = of_slim_get_device(&ctrl->ctrl, node);
-		if (!sbdev)
-			continue;
-
-		if (slim_get_logical_addr(sbdev))
-			dev_err(ctrl->dev, "Failed to get logical address\n");
-		put_device(&sbdev->dev);
-	}
+	/* 设备可能挂在多层 of 节点下面，直接扫总线上的 slim 设备 */
+	bus_for_each_dev(&slimbus_bus, NULL, ctrl, qcom_slim_ngd_up_one);
 }
 
 static void qcom_slim_ngd_master_worker(struct work_struct *work)
@@ -1280,8 +1381,8 @@ capability_retry:
 			dev_err(ctrl->dev, "unexpected state:%d\n",
 						ctrl->state);
 
-		if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN)
-			qcom_slim_ngd_notify_slaves(ctrl);
+		pr_info("DBGSLIM: 不管 state=%d，都去通知从设备\n", ctrl->state);
+		qcom_slim_ngd_notify_slaves(ctrl);
 
 	} else if (ret == -EIO) {
 		dev_err(ctrl->dev, "capability message NACKed, retrying\n");
@@ -1307,6 +1408,8 @@ static int qcom_slim_ngd_runtime_resume(struct device *dev)
 	struct qcom_slim_ngd_ctrl *ctrl = dev_get_drvdata(dev);
 	int ret = 0;
 
+	pr_info("DBGSLIM: runtime_resume 进入 state=%d\n", ctrl->state);
+
 	if (!ctrl->qmi.handle)
 		return 0;
 
@@ -1328,7 +1431,26 @@ static int qcom_slim_ngd_runtime_resume(struct device *dev)
 static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 {
 	if (enable) {
-		int ret = qcom_slim_qmi_init(ctrl, false);
+		int ret;
+
+		pr_info("DBGSLIM: ngd_enable(true) 进入 registered=%d state=%d\n",
+			ctrl->registered, ctrl->state);
+
+		/*
+		 * Both the PDR state notifier and the LPASS SSR notifier can
+		 * schedule the up worker, and pm_runtime_resume() drives the
+		 * controller up as well, so this runs more than once per boot
+		 * without a matching qcom_slim_ngd_down().  Nothing below is
+		 * idempotent: qmi init would leak the previous handle, the
+		 * runtime PM put would underflow, and slim_register_controller()
+		 * allocates a fresh id and registers the same client devices
+		 * again, which fails with -EEXIST and leaves the bus half set
+		 * up.
+		 */
+		if (ctrl->registered)
+			return 0;
+
+		ret = qcom_slim_qmi_init(ctrl, false);
 
 		if (ret) {
 			dev_err(ctrl->dev, "qmi init fail, ret:%d, state:%d\n",
@@ -1352,10 +1474,16 @@ static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 			return ret;
 		}
 
+		ctrl->registered = true;
+
 		dev_info(ctrl->dev, "SLIM controller Registered\n");
 	} else {
 		qcom_slim_qmi_exit(ctrl);
+		if (!ctrl->registered)
+			return 0;
+
 		slim_unregister_controller(&ctrl->ctrl);
+		ctrl->registered = false;
 	}
 
 	return 0;
@@ -1369,11 +1497,23 @@ static int qcom_slim_ngd_qmi_new_server(struct qmi_handle *hdl,
 	struct qcom_slim_ngd_ctrl *ctrl =
 		container_of(qmi, struct qcom_slim_ngd_ctrl, qmi);
 
+	pr_info("DBGSLIM: 找到服务 id=%d inst=%d ver=%d node=%d port=%d\n",
+		service->service, service->instance, service->version,
+		service->node, service->port);
 	qmi->svc_info.sq_family = AF_QIPCRTR;
 	qmi->svc_info.sq_node = service->node;
 	qmi->svc_info.sq_port = service->port;
 
 	complete(&ctrl->qmi_up);
+
+	/*
+	 * PDR 的 avs/audio UP 通知有时在模块加载之前就发完了，我们会漏掉，
+	 * 之后就再也收不到——驱动永远不动。既然 QMI 服务已经在了，自己排上。
+	 */
+	if (!ctrl->registered) {
+		pr_info("DBGSLIM: QMI 服务到手，自己排 up_worker\n");
+		schedule_work(&ctrl->ngd_up_work);
+	}
 
 	return 0;
 }
@@ -1401,6 +1541,7 @@ static int qcom_slim_ngd_qmi_svc_event_init(struct qcom_slim_ngd_ctrl *ctrl)
 	struct qcom_slim_ngd_qmi *qmi = &ctrl->qmi;
 	int ret;
 
+	pr_info("DBGSLIM: qmi_svc_event_init 进入\n");
 	ret = qmi_handle_init(&qmi->svc_event_hdl, 0,
 				&qcom_slim_ngd_qmi_svc_event_ops, NULL);
 	if (ret < 0) {
@@ -1452,6 +1593,7 @@ static void qcom_slim_ngd_up_worker(struct work_struct *work)
 	struct qcom_slim_ngd_ctrl *ctrl;
 
 	ctrl = container_of(work, struct qcom_slim_ngd_ctrl, ngd_up_work);
+	pr_info("DBGSLIM: up_worker 起来了\n");
 
 	/* Make sure qmi service is up before continuing */
 	if (!wait_for_completion_interruptible_timeout(&ctrl->qmi_up,
@@ -1460,9 +1602,24 @@ static void qcom_slim_ngd_up_worker(struct work_struct *work)
 		return;
 	}
 
-	mutex_lock(&ctrl->ssr_lock);
-	qcom_slim_ngd_enable(ctrl, true);
-	mutex_unlock(&ctrl->ssr_lock);
+	{
+		int i, ret = -EINVAL;
+
+		for (i = 0; i < 15; i++) {
+			mutex_lock(&ctrl->ssr_lock);
+			ret = qcom_slim_ngd_enable(ctrl, true);
+			mutex_unlock(&ctrl->ssr_lock);
+			if (!ret)
+				break;
+			pr_info("DBGSLIM: 第 %d 次 enable 失败 %d，2 秒后重试\n", i + 1, ret);
+			msleep(2000);
+		}
+		pr_info("DBGSLIM: enable 最终 ret=%d（尝试 %d 次）\n", ret, i);
+		if (!ret) {
+			pr_info("DBGSLIM: 控制器已注册，现在去通知从设备\n");
+			qcom_slim_ngd_notify_slaves(ctrl);
+		}
+	}
 }
 
 static int qcom_slim_ngd_ssr_pdr_notify(struct qcom_slim_ngd_ctrl *ctrl,
@@ -1566,6 +1723,7 @@ static int qcom_slim_ngd_probe(struct platform_device *pdev)
 	struct qcom_slim_ngd_ctrl *ctrl = dev_get_drvdata(dev->parent);
 	int ret;
 
+	pr_info("DBGSLIM: ngd_probe 进入\n");
 	ctrl->ctrl.dev = dev;
 
 	platform_set_drvdata(pdev, ctrl);
@@ -1588,6 +1746,7 @@ static int qcom_slim_ngd_probe(struct platform_device *pdev)
 		ret = -ENOMEM;
 		goto wq_err;
 	}
+	pr_info("DBGSLIM: ngd_probe 结束（QMI 已注册，等 ADSP）\n");
 
 	return 0;
 wq_err:
@@ -1605,6 +1764,8 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	int ret;
 	struct pdr_service *pds;
 
+	pr_info("DBGSLIM: ctrl_probe 进入\n");
+
 	ctrl = devm_kzalloc(dev, sizeof(*ctrl), GFP_KERNEL);
 	if (!ctrl)
 		return -ENOMEM;
@@ -1614,16 +1775,25 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	ctrl->base = devm_platform_get_and_ioremap_resource(pdev, 0, NULL);
 	if (IS_ERR(ctrl->base))
 		return PTR_ERR(ctrl->base);
+	pr_info("DBGSLIM: ioremap 完成\n");
 
 	ret = platform_get_irq(pdev, 0);
 	if (ret < 0)
 		return ret;
+	pr_info("DBGSLIM: 拿到 irq %d，准备 request_irq\n", ret);
 
+	if (noirq) {
+		pr_info("DBGSLIM: noirq=1，不注册中断，先看写寄存器还挂不挂\n");
+		ret = 0;
+		goto skip_irq;
+	}
 	ret = devm_request_irq(dev, ret, qcom_slim_ngd_interrupt,
 			       IRQF_TRIGGER_HIGH, "slim-ngd", ctrl);
+	pr_info("DBGSLIM: request_irq 返回 %d\n", ret);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "request IRQ failed\n");
 
+skip_irq:
 	ctrl->nb.notifier_call = qcom_slim_ngd_ssr_notify;
 	ctrl->notifier = qcom_register_ssr_notifier("lpass", &ctrl->nb);
 	if (IS_ERR(ctrl->notifier))
@@ -1662,8 +1832,20 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 		goto err_pdr_lookup;
 	}
 
+	pr_info("DBGSLIM: PDR 注册完成，准备注册子驱动\n");
 	platform_driver_register(&qcom_slim_ngd_driver);
-	return of_qcom_slim_ngd_register(dev, ctrl);
+	ret = of_qcom_slim_ngd_register(dev, ctrl);
+	pr_info("DBGSLIM: ctrl_probe 结束 ret=%d\n", ret);
+
+	if (force_up && !ret) {
+		pr_info("DBGSLIM: force_up 生效，2 秒后自己拉起来\n");
+		msleep(2000);
+		mutex_lock(&ctrl->ssr_lock);
+		ret = qcom_slim_ngd_enable(ctrl, true);
+		mutex_unlock(&ctrl->ssr_lock);
+		pr_info("DBGSLIM: force_up enable ret=%d\n", ret);
+	}
+	return ret;
 
 err_pdr_alloc:
 	qcom_unregister_ssr_notifier(ctrl->notifier, &ctrl->nb);

@@ -72,6 +72,14 @@ static int slim_device_probe(struct device *dev)
 	/* try getting the logical address after probe */
 	ret = slim_get_logical_addr(sbdev);
 	if (!ret) {
+		/*
+		 * 枚举阶段就已经把状态置成 UP 了（那时还没有驱动），
+		 * 于是这里这次 update 会被 "status 没变就 return" 吞掉，
+		 * 驱动永远收不到 device_status(UP)，codec 也就永远不 bring-up。
+		 * 绑定时强制让驱动收到一次通知。
+		 */
+		if (sbdev->status == SLIM_DEVICE_STATUS_UP)
+			sbdev->status = SLIM_DEVICE_STATUS_DOWN;
 		slim_device_update_status(sbdev, SLIM_DEVICE_STATUS_UP);
 	} else {
 		dev_err(&sbdev->dev, "Failed to get logical address\n");

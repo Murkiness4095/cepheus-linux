@@ -36,11 +36,6 @@
 #include "../fts.h"
 
 /* HW DATA */
-#define GPIO_NOT_DEFINED \
-	-1 /* /< value assumed by reset_gpio when
-					 * the reset pin of the IC is not
-					 * connected */
-
 #define ADDR_SIZE_HW_REG \
 	BITS_32 /* /< value of AddrSize for Hw register
 					 * in FTI @see AddrSize */
@@ -207,7 +202,6 @@ typedef struct {
 /** @}*/
 
 int initCore(struct fts_ts_info *info);
-void setResetGpio(int gpio);
 int fts_system_reset(void);
 int isSystemResettedUp(void);
 int isSystemResettedDown(void);

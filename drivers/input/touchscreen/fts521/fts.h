@@ -161,9 +161,7 @@
   */
 struct fts_hw_platform_data {
 	int (*power)(bool on);
-	int irq_gpio; /* /< number of the gpio associated to the interrupt pin
-			 * */
-	int reset_gpio; /* /< number of the gpio associated to the reset pin */
+	struct gpio_desc *reset_gpio;
 	unsigned long irq_flags;
 	unsigned int x_max;
 	unsigned int y_max;

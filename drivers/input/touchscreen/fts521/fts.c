@@ -46,8 +46,8 @@
 #include <linux/spi/spi.h>
 #include <linux/completion.h>
 #include <linux/device.h>
-#include <linux/gpio.h>
-#include <linux/of_gpio.h>
+#include <linux/gpio/consumer.h>
+#include <linux/of.h>
 #include <linux/regulator/consumer.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/notifier.h>
@@ -2367,8 +2367,8 @@ int fts_chip_powercycle(struct fts_ts_info *info)
 				 tag, __func__);
 	}
 
-	if (info->board->reset_gpio != GPIO_NOT_DEFINED)
-		gpio_set_value(info->board->reset_gpio, 0);
+	if (info->board->reset_gpio)
+		gpiod_set_value_cansleep(info->board->reset_gpio, 0);
 	else
 		msleep(300);
 
@@ -2392,10 +2392,10 @@ int fts_chip_powercycle(struct fts_ts_info *info)
 	msleep(5); /* time needed by the regulators for reaching the regime
 			 * values */
 
-	if (info->board->reset_gpio != GPIO_NOT_DEFINED) {
+	if (info->board->reset_gpio) {
 		msleep(10); /* time to wait before bring up the reset gpio
 				 * after the power up of the regulators */
-		gpio_set_value(info->board->reset_gpio, 1);
+		gpiod_set_value_cansleep(info->board->reset_gpio, 1);
 	}
 
 	release_all_touches(info);
@@ -2798,12 +2798,12 @@ static int fts_get_reg(struct fts_ts_info *info, bool get)
 	return OK;
 
 regulator_put:
-	if (info->vdd_reg) {
+	if (!IS_ERR_OR_NULL(info->vdd_reg)) {
 		regulator_put(info->vdd_reg);
 		info->vdd_reg = NULL;
 	}
 
-	if (info->avdd_reg) {
+	if (!IS_ERR_OR_NULL(info->avdd_reg)) {
 		regulator_put(info->avdd_reg);
 		info->avdd_reg = NULL;
 	}
@@ -2861,83 +2861,32 @@ exit:
 	return retval;
 }
 
-/**
-  * Configure a GPIO according to the parameters
-  * @param gpio gpio number
-  * @param config if true, the gpio is set up otherwise it is free
-  * @param dir direction of the gpio, 0 = in, 1 = out
-  * @param state initial value (if the direction is in, this parameter is
-  * ignored)
-  * return error code
-  */
-static int fts_gpio_setup(int gpio, bool config, int dir, int state)
-{
-	int retval = 0;
-	unsigned char buf[16];
-
-	if (config) {
-		snprintf(buf, 16, "fts_gpio_%u\n", gpio);
-
-		retval = gpio_request(gpio, buf);
-		if (retval) {
-			logError(1, "%s %s: Failed to get gpio %d (code: %d)",
-				 tag, __func__, gpio, retval);
-			return retval;
-		}
-
-		if (dir == 0)
-			retval = gpio_direction_input(gpio);
-		else
-			retval = gpio_direction_output(gpio, state);
-		if (retval) {
-			logError(1, "%s %s: Failed to set gpio %d direction",
-				 tag, __func__, gpio);
-			return retval;
-		}
-	} else
-		gpio_free(gpio);
-
-	return retval;
-}
-
-/**
-  * Setup the IRQ and RESET (if present) gpios.
-  * If the Reset Gpio is present it will perform a cycle HIGH-LOW-HIGH in order
-  *to assure that the IC has been reset properly
-  */
 static int fts_set_gpio(struct fts_ts_info *info)
 {
-	int retval;
-	struct fts_hw_platform_data *bdata = info->board;
+	struct device *dev = info->dev;
+	struct gpio_desc *irq_gpio, *reset_gpio;
+	int irq;
 
-	retval = fts_gpio_setup(bdata->irq_gpio, true, 0, 0);
-	if (retval < 0) {
-		logError(1, "%s %s: Failed to configure irq GPIO\n", tag,
-			 __func__);
-		goto err_gpio_irq;
-	}
+	irq_gpio = devm_gpiod_get(dev, "fts,irq", GPIOD_IN);
+	if (IS_ERR(irq_gpio))
+		return dev_err_probe(dev, PTR_ERR(irq_gpio), "Failed to get IRQ GPIO\n");
 
-	if (bdata->reset_gpio >= 0) {
-		retval = fts_gpio_setup(bdata->reset_gpio, true, 1, 0);
-		if (retval < 0) {
-			logError(1, "%s %s: Failed to configure reset GPIO\n",
-				 tag, __func__);
-			goto err_gpio_reset;
-		}
-	}
-	if (bdata->reset_gpio >= 0) {
-		gpio_set_value(bdata->reset_gpio, 0);
+	irq = gpiod_to_irq(irq_gpio);
+	if (irq < 0)
+		return dev_err_probe(dev, irq, "Failed to map IRQ GPIO\n");
+	info->client->irq = irq;
+
+	reset_gpio = devm_gpiod_get_optional(dev, "fts,reset", GPIOD_OUT_LOW);
+	if (IS_ERR(reset_gpio))
+		return dev_err_probe(dev, PTR_ERR(reset_gpio), "Failed to get reset GPIO\n");
+
+	info->board->reset_gpio = reset_gpio;
+	if (reset_gpio) {
 		msleep(10);
-		gpio_set_value(bdata->reset_gpio, 1);
+		gpiod_set_value_cansleep(reset_gpio, 1);
 	}
 
-	return OK;
-
-err_gpio_reset:
-	fts_gpio_setup(bdata->irq_gpio, false, 0, 0);
-	bdata->reset_gpio = GPIO_NOT_DEFINED;
-err_gpio_irq:
-	return retval;
+	return 0;
 }
 
 #ifdef CONFIG_PINCTRL
@@ -2985,8 +2934,7 @@ err_pinctrl_get:
 /**
   * Retrieve and parse the hw information from the device tree node defined in
   * the system.
-  * the most important information to obtain are: IRQ and RESET gpio numbers,
-  * power regulator names
+  * Read regulator names, IRQ flags and the touch coordinate range.
   * In the device file node is possible to define additional optional
   *information that can be parsed here.
   */
@@ -2996,10 +2944,6 @@ static int parse_dt(struct device *dev, struct fts_hw_platform_data *bdata)
 	const char *name;
 	struct device_node *np = dev->of_node;
 	u32 temp_val;
-
-	bdata->irq_gpio = of_get_named_gpio(np, "fts,irq-gpio", 0);
-
-	logError(0, "%s irq_gpio = %d\n", tag, bdata->irq_gpio);
 
 	retval = of_property_read_string(np, "fts,regulator_dvdd", &name);
 	if (retval == -EINVAL)
@@ -3020,12 +2964,6 @@ static int parse_dt(struct device *dev, struct fts_hw_platform_data *bdata)
 		bdata->avdd_reg_name = name;
 		logError(0, "%s bus_reg_name = %s\n", tag, name);
 	}
-
-	if (of_property_read_bool(np, "fts,reset-gpio")) {
-		bdata->reset_gpio = of_get_named_gpio(np, "fts,reset-gpio", 0);
-		logError(0, "%s reset_gpio =%d\n", tag, bdata->reset_gpio);
-	} else
-		bdata->reset_gpio = GPIO_NOT_DEFINED;
 
 	retval = of_property_read_u32(np, "fts,irq-flags", &temp_val);
 	if (retval < 0)
@@ -3068,8 +3006,6 @@ static int fts_probe(struct spi_device *client)
 	struct fts_ts_info *info = NULL;
 	int error = 0;
 	struct device_node *dp = client->dev.of_node;
-	int retval;
-	int skip_5_1 = 0;
 	u16 bus_type;
 
 	logError(1, "%s %s: driver probe begin!\n", tag, __func__);
@@ -3120,40 +3056,30 @@ static int fts_probe(struct spi_device *client)
 
 	dev_set_drvdata(info->dev, info);
 
-	if (dp) {
-		info->board = devm_kzalloc(&client->dev,
-					   sizeof(struct fts_hw_platform_data),
-					   GFP_KERNEL);
-		if (!info->board) {
-			logError(1, "%s ERROR:info.board kzalloc failed\n",
-				 tag);
-			goto ProbeErrorExit_1;
-		}
-		parse_dt(&client->dev, info->board);
-	}
-
-	logError(0, "%s SET Regulators:\n", tag);
-	retval = fts_get_reg(info, true);
-	if (retval < 0) {
-		logError(1, "%s ERROR: %s: Failed to get regulators\n", tag,
-			 __func__);
+	if (!dp) {
+		error = -EINVAL;
 		goto ProbeErrorExit_1;
 	}
-
-	retval = fts_enable_reg(info, true);
-	if (retval < 0) {
-		logError(1, "%s %s: ERROR Failed to enable regulators\n", tag,
-			 __func__);
-		goto ProbeErrorExit_2;
+	info->board = devm_kzalloc(info->dev, sizeof(*info->board), GFP_KERNEL);
+	if (!info->board) {
+		error = -ENOMEM;
+		goto ProbeErrorExit_1;
 	}
+	error = parse_dt(info->dev, info->board);
+	if (error)
+		goto ProbeErrorExit_1;
 
-	logError(0, "%s SET GPIOS:\n", tag);
-	retval = fts_set_gpio(info);
-	if (retval < 0) {
-		logError(1, "%s %s: ERROR Failed to set up GPIO's\n", tag,
-			 __func__);
+	error = fts_get_reg(info, true);
+	if (error)
+		goto ProbeErrorExit_1;
+
+	error = fts_enable_reg(info, true);
+	if (error)
 		goto ProbeErrorExit_2;
-	}
+
+	error = fts_set_gpio(info);
+	if (error)
+		goto ProbeErrorExit_3;
 
 #ifdef CONFIG_PINCTRL
 	logError(0, "%s %s: Pinctrl Init!\n", tag, __func__);
@@ -3171,10 +3097,10 @@ static int fts_probe(struct spi_device *client)
 	}
 #endif
 
-	info->client->irq = gpio_to_irq(info->board->irq_gpio);
-
 	logError(0, "%s SET Event Handler:\n", tag);
-	device_init_wakeup(&client->dev, 1);
+	error = device_init_wakeup(info->dev, true);
+	if (error)
+		goto ProbeErrorExit_3;
 	info->event_wq =
 		alloc_workqueue("fts-event-queue",
 				WQ_UNBOUND | WQ_HIGHPRI | WQ_CPU_INTENSIVE, 1);
@@ -3213,9 +3139,9 @@ static int fts_probe(struct spi_device *client)
 	/* __set_bit(BTN_TOOL_FINGER, info->input_dev->keybit); */
 	/* __set_bit(BTN_TOOL_PEN, info->input_dev->keybit); */
 
-	input_mt_init_slots(info->input_dev, TOUCH_ID_MAX, INPUT_MT_DIRECT);
-
-	/* input_mt_init_slots(info->input_dev, TOUCH_ID_MAX); */
+	error = input_mt_init_slots(info->input_dev, TOUCH_ID_MAX, INPUT_MT_DIRECT);
+	if (error)
+		goto ProbeErrorExit_5_1;
 
 	input_set_abs_params(info->input_dev, ABS_MT_POSITION_X, X_AXIS_MIN,
 			     info->board->x_max - 1, 0, 0);
@@ -3279,11 +3205,9 @@ static int fts_probe(struct spi_device *client)
 	error = input_register_device(info->input_dev);
 	if (error) {
 		logError(1, "%s ERROR: No such input device\n", tag);
-		error = -ENODEV;
 		goto ProbeErrorExit_5_1;
 	}
 
-	skip_5_1 = 1;
 	/* track slots */
 	info->touch_id = 0;
 #ifdef STYLUS_MODE
@@ -3328,7 +3252,7 @@ static int fts_probe(struct spi_device *client)
 	error = sysfs_create_group(&client->dev.kobj, &info->attrs);
 	if (error) {
 		logError(1, "%s ERROR: Cannot create sysfs structure!\n", tag);
-		error = -ENODEV;
+		fts_interrupt_uninstall(info);
 		goto ProbeErrorExit_6;
 	}
 
@@ -3337,21 +3261,25 @@ static int fts_probe(struct spi_device *client)
 
 ProbeErrorExit_6:
 	input_unregister_device(info->input_dev);
+	goto ProbeErrorExit_5;
 
 ProbeErrorExit_5_1:
-	if (skip_5_1 != 1)
-		input_free_device(info->input_dev);
+	input_free_device(info->input_dev);
 
 ProbeErrorExit_5:
 	destroy_workqueue(info->event_wq);
 
 ProbeErrorExit_4:
+	device_init_wakeup(info->dev, false);
+
+ProbeErrorExit_3:
 	fts_enable_reg(info, false);
 
 ProbeErrorExit_2:
 	fts_get_reg(info, false);
 
 ProbeErrorExit_1:
+	dev_set_drvdata(info->dev, NULL);
 	kfree(info);
 
 ProbeErrorExit_0:
@@ -3384,15 +3312,14 @@ static void fts_remove(struct spi_device *client)
 	/* unregister the device */
 	input_unregister_device(info->input_dev);
 
-	/* input_free_device(info->input_dev ); */
-
 	/* Remove the work thread */
 	destroy_workqueue(info->event_wq);
+	device_init_wakeup(info->dev, false);
 
 	fts_enable_reg(info, false);
 	fts_get_reg(info, false);
 
-	/* free all */
+	dev_set_drvdata(info->dev, NULL);
 	kfree(info);
 }
 

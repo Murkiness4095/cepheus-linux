@@ -32,7 +32,7 @@
 #include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/interrupt.h>
-#include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
 #include "ftsCore.h"
 #include "ftsError.h"
 #include "ftsIO.h"
@@ -46,10 +46,6 @@ SysInfo systemInfo; /* /< Global System Info variable, accessible in all the
 			 * driver */
 /** @}*/
 
-static int reset_gpio = GPIO_NOT_DEFINED; /* /< gpio number of the rest
-						 * pin, the value is
-						 *  GPIO_NOT_DEFINED if the
-						 * reset pin is not connected */
 static int system_reseted_up; /* /< flag checked during resume to
 					 * understand if there was a system
 					 * reset and restore the proper state */
@@ -76,24 +72,12 @@ int initCore(struct fts_ts_info *info)
 	logError(0, "%s %s: Initialization of the Core...\n", tag, __func__);
 	ret |= openChannel(info->client);
 	ret |= resetErrorList();
-	setResetGpio(info->board->reset_gpio);
 	if (ret < OK)
 		logError(0, "%s %s: Initialization Core ERROR %08X!\n", tag,
 			 __func__, ret);
 	else
 		logError(0, "%s %s: Initialization Finished!\n", tag, __func__);
 	return ret;
-}
-
-/**
-  * Set the reset_gpio variable with the actual gpio number of the board link to
-  *the reset pin
-  * @param gpio gpio number link to the reset pin of the IC
-  */
-void setResetGpio(int gpio)
-{
-	reset_gpio = gpio;
-	logError(0, "%s setResetGpio: reset_gpio = %d\n", tag, reset_gpio);
 }
 
 /**
@@ -104,6 +88,8 @@ void setResetGpio(int gpio)
   */
 int fts_system_reset(void)
 {
+	struct fts_ts_info *info = dev_get_drvdata(getDev());
+	struct gpio_desc *reset_gpio = info->board->reset_gpio;
 	u8 readData[FIFO_EVENT_SIZE];
 	int event_to_search;
 	int res = -1;
@@ -118,14 +104,14 @@ int fts_system_reset(void)
 		fts_disableInterrupt(); /* disable interrupt before resetting to
 					 * be able to get boot events */
 
-		if (reset_gpio == GPIO_NOT_DEFINED)
+		if (!reset_gpio)
 			res = fts_writeU8UX(FTS_CMD_HW_REG_W, ADDR_SIZE_HW_REG,
 					    ADDR_SYSTEM_RESET, data,
 					    ARRAY_SIZE(data));
 		else {
-			gpio_set_value(reset_gpio, 0);
+			gpiod_set_value_cansleep(reset_gpio, 0);
 			msleep(10);
-			gpio_set_value(reset_gpio, 1);
+			gpiod_set_value_cansleep(reset_gpio, 1);
 			res = OK;
 		}
 		if (res < OK)

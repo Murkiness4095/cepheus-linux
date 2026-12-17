@@ -126,6 +126,7 @@ static void release_all_touches(struct fts_ts_info *info)
 		input_mt_report_slot_state(info->input_dev, type, 0);
 		input_report_abs(info->input_dev, ABS_MT_TRACKING_ID, -1);
 	}
+	input_report_key(info->input_dev, BTN_TOUCH, 0);
 	input_sync(info->input_dev);
 	info->touch_id = 0;
 #ifdef STYLUS_MODE
@@ -1360,14 +1361,12 @@ static void fts_enter_pointer_event_handler(struct fts_ts_info *info,
 		/* logError(0, "%s  %s : It is a palm!\n",tag,__func__); */
 		tool = MT_TOOL_FINGER;
 		touch_condition = 1;
-		__set_bit(touchId, &info->touch_id);
 		break;
 
 	case TOUCH_TYPE_HOVER:
 		tool = MT_TOOL_FINGER;
 		touch_condition = 0; /* need to hover */
 		z = 0; /* no pressure */
-		__set_bit(touchId, &info->touch_id);
 		distance = DISTANCE_MAX; /* check with fw report the
 						 * hovering distance */
 		break;
@@ -1383,7 +1382,9 @@ static void fts_enter_pointer_event_handler(struct fts_ts_info *info,
 
 	/* logError(0, "%s  %s : TouchID = %d,Touchcount = %d
 	 *\n",tag,__func__,touchId,touchcount); */
-	input_report_key(info->input_dev, BTN_TOUCH, touch_condition);
+	/* Count contacts across all slots, excluding hover. */
+	__assign_bit(touchId, &info->touch_id, touch_condition);
+	input_report_key(info->input_dev, BTN_TOUCH, info->touch_id != 0);
 
 	/* input_report_abs(info->input_dev, ABS_MT_TRACKING_ID, touchId); */
 	input_report_abs(info->input_dev, ABS_MT_POSITION_X, x);
@@ -1435,7 +1436,6 @@ static void fts_leave_pointer_event_handler(struct fts_ts_info *info,
 	/* logError(0, "%s  %s : It is a palm!\n",tag,__func__); */
 	case TOUCH_TYPE_HOVER:
 		tool = MT_TOOL_FINGER;
-		__clear_bit(touchId, &info->touch_id);
 		break;
 
 	case TOUCH_TYPE_INVALID:
@@ -1446,6 +1446,8 @@ static void fts_leave_pointer_event_handler(struct fts_ts_info *info,
 	}
 
 	input_mt_report_slot_state(info->input_dev, tool, 0);
+	__clear_bit(touchId, &info->touch_id);
+	input_report_key(info->input_dev, BTN_TOUCH, info->touch_id != 0);
 
 	/* logError(0, "%s  %s : TouchID = %d, Touchcount = %d\n",tag,__func__,
 	  *	touchId,touchcount); */

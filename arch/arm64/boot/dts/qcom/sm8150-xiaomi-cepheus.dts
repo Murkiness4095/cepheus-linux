@@ -816,11 +816,12 @@
 };
 
 &gpu_zap_shader {
-	firmware-name = "qcom/sm8150/a640_zap.mdt";
+	firmware-name = "qcom/sm8150/xiaomi/cepheus/a640_zap.mbn";
 };
 
 /* ADSP：音频 + 电池管理（battmgr）都靠它 */
 &remoteproc_adsp {
+	firmware-name = "qcom/sm8150/xiaomi/cepheus/adsp.mbn";
 	status = "okay";
 
 	glink-edge {

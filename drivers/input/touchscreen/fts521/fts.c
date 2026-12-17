@@ -2504,17 +2504,11 @@ static int fts_mode_handler(struct fts_ts_info *info, int force)
 					 __func__);
 		}
 #endif
-		/* if some selective scan want to be enabled can be done an or
-		 * of the following options */
-		/* settings[0] = ACTIVE_MULTI_TOUCH | ACTIVE_KEY | ACTIVE_HOVER
-		 * | ACTIVE_PROXIMITY | ACTIVE_FORCE; */
-		settings[0] = 0xFF; /* enable all the possible scans mode
-					 * supported by the config */
-		logError(0, "%s %s: Sense ON!\n", tag, __func__);
-		res |= setScanMode(SCAN_MODE_ACTIVE, settings[0]);
-		info->mode |= (SCAN_MODE_ACTIVE << 24);
-		MODE_ACTIVE(info->mode, settings[0]);
-
+		/* Match the normal MS/SS scan used by the cepheus firmware. */
+		ret = senseOn();
+		if (ret < OK)
+			return ret;
+		MODE_ACTIVE(info->mode, ACTIVE_MULTI_TOUCH);
 		setSystemResetedUp(0);
 		break;
 

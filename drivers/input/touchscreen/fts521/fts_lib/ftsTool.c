@@ -283,14 +283,14 @@ int attempt_function(int (*code)(void), unsigned long wait_before_retry,
 }
 
 /**
-  * Enable all the possible sensing mode supported by the FW
+  * Enable normal multi-touch sensing
   * @return OK if success or an error code which specify the type of error
   */
 int senseOn(void)
 {
 	int ret;
 
-	ret = setScanMode(SCAN_MODE_ACTIVE, 0xFF); /* enable all */
+	ret = setScanMode(SCAN_MODE_ACTIVE, ACTIVE_MULTI_TOUCH);
 	if (ret < OK) {
 		logError(1, "%s senseOn: ERROR %08X\n", tag, ret);
 		return ret;

@@ -355,7 +355,6 @@ static const struct qcom_pdm_domain_data mpss_wlan_pd = {
 	.instance_id = 180,
 	.services = {
 		"kernel/elf_loader",
-		"tms/servreg",
 		"wlan/fw",
 		NULL,
 	},

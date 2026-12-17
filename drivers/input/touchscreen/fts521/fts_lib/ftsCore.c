@@ -28,10 +28,8 @@
   ******************************************************************************
   */
 
-#include <linux/spinlock.h>
 #include <linux/delay.h>
 #include <linux/slab.h>
-#include <linux/interrupt.h>
 #include <linux/gpio/consumer.h>
 #include "ftsCore.h"
 #include "ftsError.h"
@@ -52,11 +50,6 @@ static int system_reseted_up; /* /< flag checked during resume to
 static int system_reseted_down; /* /< flag checked during suspend to
 					 * understand if there was a system
 					 * reset and restore the proper state */
-static int disable_irq_count = 1; /* /< count the number of call to
-					 * disable_irq, start with 1 because at
-					 * the boot IRQ are already disabled */
-spinlock_t fts_int; /* /< spinlock to controll the access to the
-			 * disable_irq_counter */
 
 /**
   * Initialize core variables of the library.
@@ -101,8 +94,6 @@ int fts_system_reset(void)
 	logError(0, "%s System resetting...\n", tag);
 	for (i = 0; i < RETRY_SYSTEM_RESET && res < 0; i++) {
 		resetErrorList();
-		fts_disableInterrupt(); /* disable interrupt before resetting to
-					 * be able to get boot events */
 
 		if (!reset_gpio)
 			res = fts_writeU8UX(FTS_CMD_HW_REG_W, ADDR_SIZE_HW_REG,
@@ -842,103 +833,6 @@ int writeConfig(u16 offset, u8 *data, int len)
 
 	logError(0, "%s %s: Write config memory FINISHED!\n", tag, __func__);
 	return OK;
-}
-
-/**
-  * Disable the interrupt so the ISR of the driver can not be called
-  * @return OK if success or an error code which specify the type of error
-  */
-int fts_disableInterrupt(void)
-{
-	unsigned long flag;
-
-	if (getClient() != NULL) {
-		spin_lock_irqsave(&fts_int, flag);
-		logError(0, "%s Number of disable = %d\n", tag,
-			 disable_irq_count);
-		if (disable_irq_count == 0) {
-			logError(0, "%s Executing Disable...\n", tag);
-			disable_irq(getClient()->irq);
-			disable_irq_count++;
-		}
-		/* disable_irq is re-entrant so it is required to keep track
-		  * of the number of calls of this when reenabling */
-		spin_unlock_irqrestore(&fts_int, flag);
-		logError(0, "%s Interrupt Disabled!\n", tag);
-		return OK;
-	} else {
-		logError(1, "%s %s: Impossible get client irq... ERROR %08X\n",
-			 tag, __func__, ERROR_OP_NOT_ALLOW);
-		return ERROR_OP_NOT_ALLOW;
-	}
-}
-
-/**
-  * Disable the interrupt async so the ISR of the driver can not be called
-  * @return OK if success or an error code which specify the type of error
-  */
-int fts_disableInterruptNoSync(void)
-{
-	if (getClient() != NULL) {
-		spin_lock_irq(&fts_int);
-		logError(0, "%s Number of disable = %d\n", tag,
-			 disable_irq_count);
-		if (disable_irq_count == 0) {
-			logError(0, "%s Executing Disable...\n", tag);
-			disable_irq_nosync(getClient()->irq);
-			disable_irq_count++;
-		}
-		/* disable_irq is re-entrant so it is required to keep track
-		  * of the number of calls of this when reenabling */
-
-		spin_unlock(&fts_int);
-		logError(0, "%s Interrupt No Sync Disabled!\n", tag);
-		return OK;
-	} else {
-		logError(1, "%s %s: Impossible get client irq... ERROR %08X\n",
-			 tag, __func__, ERROR_OP_NOT_ALLOW);
-		return ERROR_OP_NOT_ALLOW;
-	}
-}
-
-/**
-  * Reset the disable_irq count
-  * @return OK
-  */
-int fts_resetDisableIrqCount(void)
-{
-	disable_irq_count = 0;
-	return OK;
-}
-
-/**
-  * Enable the interrupt so the ISR of the driver can be called
-  * @return OK if success or an error code which specify the type of error
-  */
-int fts_enableInterrupt(void)
-{
-	unsigned long flag;
-
-	if (getClient() != NULL) {
-		spin_lock_irqsave(&fts_int, flag);
-		logError(0, "%s Number of re-enable = %d\n", tag,
-			 disable_irq_count);
-		while (disable_irq_count > 0) {
-			/* loop N times according on the pending number of
-			 * disable_irq to truly re-enable the int */
-			logError(0, "%s Executing Enable...\n", tag);
-			enable_irq(getClient()->irq);
-			disable_irq_count--;
-		}
-
-		spin_unlock_irqrestore(&fts_int, flag);
-		logError(0, "%s Interrupt Enabled!\n", tag);
-		return OK;
-	} else {
-		logError(1, "%s %s: Impossible get client irq... ERROR %08X\n",
-			 tag, __func__, ERROR_OP_NOT_ALLOW);
-		return ERROR_OP_NOT_ALLOW;
-	}
 }
 
 /**

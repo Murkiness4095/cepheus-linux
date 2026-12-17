@@ -319,33 +319,6 @@ int senseOff(void)
 }
 
 /**
-  * Clean up the IC status executing a system reset and giving
-  * the possibility to re-enabling the sensing
-  * @param enableTouch if 1, re-enable the sensing and the interrupt of the IC
-  * @return OK if success or an error code which specify the type of error
-  */
-int cleanUp(int enableTouch)
-{
-	int res;
-
-	logError(0, "%s cleanUp: system reset...\n", tag);
-	res = fts_system_reset();
-	if (res < OK)
-		return res;
-	if (enableTouch) {
-		logError(0, "%s cleanUp: enabling touches...\n", tag);
-		res = senseOn(); /* already enable everything */
-		if (res < OK)
-			return res;
-		logError(0, "%s cleanUp: enabling interrupts...\n", tag);
-		res = fts_enableInterrupt();
-		if (res < OK)
-			return res;
-	}
-	return OK;
-}
-
-/**
   * Transform an array of short in a matrix of short with a defined number of
   * columns and the resulting number of rows
   * @param data array of bytes to convert

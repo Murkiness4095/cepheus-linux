@@ -50,10 +50,6 @@
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
 #include <linux/pinctrl/consumer.h>
-#include <linux/notifier.h>
-/* mainline 7.x: fb notifier API removed; suspend/resume handled elsewhere */
-#include <linux/fb.h>
-#include <linux/input/mt.h>
 
 #include "fts.h"
 #include "fts_lib/ftsCore.h"
@@ -98,8 +94,6 @@ extern struct mutex gestureMask_mutex;
 static u8 key_mask = 0x00; /* /< store the last update of the key mask
 				 * published by the IC */
 #endif
-
-extern spinlock_t fts_int;
 
 static int fts_init_sensing(struct fts_ts_info *info);
 static int fts_mode_handler(struct fts_ts_info *info, int force);
@@ -1487,7 +1481,6 @@ static void fts_error_event_handler(struct fts_ts_info *info,
 
 		error = fts_system_reset();
 		error |= fts_mode_handler(info, 0);
-		error |= fts_enableInterrupt();
 		if (error < OK)
 			logError(1,
 				 "%s %s Cannot restore the device ERROR %08X\n",
@@ -1502,7 +1495,6 @@ static void fts_error_event_handler(struct fts_ts_info *info,
 		release_all_touches(info);
 		error = fts_system_reset();
 		error |= fts_mode_handler(info, 0);
-		error |= fts_enableInterrupt();
 		if (error < OK)
 			logError(1,
 				 "%s %s Cannot reset the device ERROR %08X\n",
@@ -2162,13 +2154,7 @@ retry:
 	return res;
 }
 
-/**
-  * Initialize the dispatch table with the event handlers for any possible event
-  * ID
-  * Set IRQ pin behavior (level triggered low)
-  * Register top half interrupt handler function.
-  * @see fts_interrupt_handler()
-  */
+/* Keep the FIFO private to probe until sensing is configured. */
 static int fts_interrupt_install(struct fts_ts_info *info)
 {
 	int i, error = 0;
@@ -2192,35 +2178,22 @@ static int fts_interrupt_install(struct fts_ts_info *info)
 	install_handler(info, STATUS_UPDATE, status);
 	install_handler(info, USER_REPORT, user_report);
 
-	/* disable interrupts in any case */
-	error = fts_disableInterrupt();
-
-	logError(0, "%s Interrupt Mode\n", tag);
-	if (request_threaded_irq(info->client->irq, NULL, fts_event_handler,
-				 info->board->irq_flags, FTS_TS_DRV_NAME,
-				 info)) {
-		logError(1, "%s Request irq failed\n", tag);
+	error = request_threaded_irq(info->client->irq, NULL, fts_event_handler,
+				     info->board->irq_flags | IRQF_ONESHOT | IRQF_NO_AUTOEN,
+				     FTS_TS_DRV_NAME, info);
+	if (error) {
 		kfree(info->event_dispatch_table);
-		error = -EBUSY;
+		return dev_err_probe(info->dev, error, "Failed to request IRQ\n");
 	}
 
-	return error;
+	return 0;
 }
 
-/**
-  *	Clean the dispatch table and the free the IRQ.
-  *	This function is called when the driver need to be removed
-  */
 static void fts_interrupt_uninstall(struct fts_ts_info *info)
 {
-	fts_disableInterrupt();
-
-	kfree(info->event_dispatch_table);
-
 	free_irq(info->client->irq, info);
+	kfree(info->event_dispatch_table);
 }
-
-/**@}*/
 
 /**
   * This function try to attempt to communicate with the IC for the first time
@@ -2348,11 +2321,7 @@ int fts_chip_powercycle(struct fts_ts_info *info)
 	int error = 0;
 
 	logError(0, "%s %s: Power Cycle Starting...\n", tag, __func__);
-	logError(0, "%s %s: Disabling IRQ...\n", tag, __func__);
-	/* if IRQ pin is short with DVDD a call to the ISR will triggered when
-	  * the regulator is turned off if IRQ not disabled */
-	fts_disableInterrupt();
-
+	/* Called before IRQ startup or from the oneshot IRQ thread. */
 	if (info->vdd_reg) {
 		error = regulator_disable(info->vdd_reg);
 		if (error < 0)
@@ -2407,28 +2376,23 @@ int fts_chip_powercycle(struct fts_ts_info *info)
 	return error;
 }
 
-/**
-  * Complete the boot up process, initializing the sensing of the IC according
-  * to the current setting chosen by the host
-  * Register the notifier for the suspend/resume actions and the event handler
-  * @return OK if success or an error code which specify the type of error
-  */
 static int fts_init_sensing(struct fts_ts_info *info)
 {
-	int error = 0;
+	int error;
 
-	/* fb notifier removed in mainline: no suspend/resume notifier */
-	error |= fts_interrupt_install(info); /* register event handler */
-	error |= fts_mode_handler(info, 0); /* enable the features and
-						 * sensing */
-	/* error |= fts_enableInterrupt(); */ /* enable the interrupt */
-	error |= fts_resetDisableIrqCount();
+	error = fts_interrupt_install(info);
+	if (error)
+		return error;
 
-	if (error < OK)
-		logError(1, "%s %s Init after Probe error (ERROR = %08X)\n",
-			 tag, __func__, error);
+	error = fts_mode_handler(info, 0);
+	if (error < OK) {
+		fts_interrupt_uninstall(info);
+		return error;
+	}
 
-	return error;
+	/* The active-low line stays asserted while the FIFO has data. */
+	enable_irq(info->client->irq);
+	return 0;
 }
 
 /* TODO: change this function according with the needs of customer in terms of
@@ -2632,128 +2596,6 @@ static int fts_mode_handler(struct fts_ts_info *info, int force)
 		 tag, __func__, res, info->mode);
 	return res;
 }
-
-/**
-  * Resume work function which perform a system reset, clean all the touches
-  *from the linux input system and prepare the ground for enabling the sensing
-  */
-static void fts_resume_work(struct work_struct *work)
-{
-	struct fts_ts_info *info;
-	int r;
-	info = container_of(work, struct fts_ts_info, resume_work);
-
-	fts_disableInterrupt();
-
-#ifdef CONFIG_PINCTRL
-	if (info->ts_pinctrl) {
-		r = pinctrl_select_state(info->ts_pinctrl,
-					 info->pinctrl_state_active);
-		if (r < 0)
-			logError(
-				1,
-				"%s %s: Failed to select active pinstate, r:%d",
-				tag, __func__, r);
-	}
-#endif
-
-	info->resume_bit = 1;
-	fts_system_reset();
-	release_all_touches(info);
-	fts_mode_handler(info, 0);
-	info->sensor_sleep = false;
-
-	fts_enableInterrupt();
-}
-
-/**
-  * Suspend work function which clean all the touches from Linux input system
-  *and prepare the ground to disabling the sensing or enter in gesture mode
-  */
-static void fts_suspend_work(struct work_struct *work)
-{
-	struct fts_ts_info *info;
-	info = container_of(work, struct fts_ts_info, suspend_work);
-
-	fts_disableInterrupt();
-	info->resume_bit = 0;
-
-#ifdef CONFIG_PINCTRL
-	if (info->ts_pinctrl) {
-		int r = pinctrl_select_state(info->ts_pinctrl,
-					     info->pinctrl_state_suspend);
-		if (r < 0)
-			logError(
-				1,
-				"%s %s: Failed to select suspend pinstate, r:%d",
-				tag, __func__, r);
-	}
-#endif
-	fts_mode_handler(info, 0);
-	release_all_touches(info);
-	info->sensor_sleep = true;
-
-	if (info->gesture_enabled) {
-		logError(0, "%s %s: enter gesture mode!\n", tag, __func__);
-		fts_enableInterrupt();
-	}
-}
-/** @}*/
-
-/**
-  * Callback function used to detect the suspend/resume events generated by
-  * clicking the power button.
-  * This function schedule a suspend or resume work according to the event
-  * received.
-  */
-#if 0  /* fb notifier removed in mainline 6.x/7.x */
-static int fts_fb_state_chg_callback(struct notifier_block *nb,
-				     unsigned long val, void *data)
-{
-	struct fts_ts_info *info =
-		container_of(nb, struct fts_ts_info, notifier);
-	struct fb_event *evdata = data;
-
-	if (val != FB_EVENT_BLANK)
-		return 0;
-
-	logError(0, "%s %s: fts notifier begin!\n", tag, __func__);
-
-	if (evdata && evdata->data && info) {
-		int blank = *(int *)evdata->data;
-		pr_info("%s %s: blank value: %d", tag, __func__, blank);
-		switch (blank) {
-		case FB_BLANK_POWERDOWN:
-			if (info->sensor_sleep)
-				break;
-
-			logError(0, "%s %s: FB_BLANK_POWERDOWN\n", tag,
-				 __func__);
-
-			queue_work(info->event_wq, &info->suspend_work);
-
-			break;
-
-		case FB_BLANK_UNBLANK:
-			if (!info->sensor_sleep)
-				break;
-
-			logError(0, "%s %s: FB_BLANK_UNBLANK\n", tag, __func__);
-
-			queue_work(info->event_wq, &info->resume_work);
-			break;
-		default:
-			break;
-		}
-	}
-	return NOTIFY_OK;
-}
-
-static struct notifier_block fts_noti_block = {
-	.notifier_call = fts_fb_state_chg_callback,
-};
-
-#endif
 
 /**
   * From the name of the power regulator get/put the actual regulator structs
@@ -2969,7 +2811,7 @@ static int parse_dt(struct device *dev, struct fts_hw_platform_data *bdata)
 	if (retval < 0)
 		return retval;
 	else
-		bdata->irq_flags = temp_val;
+		bdata->irq_flags = temp_val & IRQF_TRIGGER_MASK;
 
 	retval = of_property_read_u32(np, "fts,x-max", &temp_val);
 	if (retval < 0)
@@ -2991,9 +2833,7 @@ static int parse_dt(struct device *dev, struct fts_hw_platform_data *bdata)
   *same name compatible name
   * This function allocate, initialize and define all the most important
   *function and flow that are used by the driver to operate with the IC.
-  * It allocates device variables, initialize queues and schedule works,
-  *registers the IRQ handler, suspend/resume callbacks, registers the device to
-  *the linux input subsystem etc.
+  * Initialize the controller and register the input device and IRQ.
   */
 #ifdef I2C_INTERFACE
 static int fts_probe(struct i2c_client *client)
@@ -3101,26 +2941,12 @@ static int fts_probe(struct spi_device *client)
 	error = device_init_wakeup(info->dev, true);
 	if (error)
 		goto ProbeErrorExit_3;
-	info->event_wq =
-		alloc_workqueue("fts-event-queue",
-				WQ_UNBOUND | WQ_HIGHPRI | WQ_CPU_INTENSIVE, 1);
-	if (!info->event_wq) {
-		logError(1, "%s ERROR: Cannot create work thread\n", tag);
-		error = -ENOMEM;
-		goto ProbeErrorExit_4;
-	}
-
-	INIT_WORK(&info->resume_work, fts_resume_work);
-	INIT_WORK(&info->suspend_work, fts_suspend_work);
-
-	info->dev = &info->client->dev;
-
 	logError(0, "%s SET Input Device Property:\n", tag);
 	info->input_dev = input_allocate_device();
 	if (!info->input_dev) {
 		logError(1, "%s ERROR: No such input device defined!\n", tag);
 		error = -ENODEV;
-		goto ProbeErrorExit_5;
+		goto ProbeErrorExit_4;
 	}
 	info->input_dev->dev.parent = &client->dev;
 	info->input_dev->name = FTS_TS_DRV_NAME;
@@ -3199,8 +3025,6 @@ static int fts_probe(struct spi_device *client)
 	mutex_init(&gestureMask_mutex);
 #endif
 
-	spin_lock_init(&fts_int);
-
 	/* register the multi-touch input device */
 	error = input_register_device(info->input_dev);
 	if (error) {
@@ -3261,13 +3085,10 @@ static int fts_probe(struct spi_device *client)
 
 ProbeErrorExit_6:
 	input_unregister_device(info->input_dev);
-	goto ProbeErrorExit_5;
+	goto ProbeErrorExit_4;
 
 ProbeErrorExit_5_1:
 	input_free_device(info->input_dev);
-
-ProbeErrorExit_5:
-	destroy_workqueue(info->event_wq);
 
 ProbeErrorExit_4:
 	device_init_wakeup(info->dev, false);
@@ -3308,12 +3129,9 @@ static void fts_remove(struct spi_device *client)
 	/* remove interrupt and event handlers */
 	fts_interrupt_uninstall(info);
 
-
 	/* unregister the device */
 	input_unregister_device(info->input_dev);
 
-	/* Remove the work thread */
-	destroy_workqueue(info->event_wq);
 	device_init_wakeup(info->dev, false);
 
 	fts_enable_reg(info, false);

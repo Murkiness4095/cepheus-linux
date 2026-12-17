@@ -217,10 +217,6 @@ int writeSysCmd(u8 sys_cmd, u8 *sett, int size);
 int readSysInfo(int request);
 int readConfig(u16 offset, u8 *outBuf, int len);
 int writeConfig(u16 offset, u8 *data, int len);
-int fts_disableInterrupt(void);
-int fts_disableInterruptNoSync(void);
-int fts_resetDisableIrqCount(void);
-int fts_enableInterrupt(void);
 int requestSyncFrame(u8 type);
 
 #endif /* FTS_CORE_H */

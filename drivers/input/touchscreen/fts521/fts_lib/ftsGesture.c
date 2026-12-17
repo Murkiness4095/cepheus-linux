@@ -251,14 +251,7 @@ END:
   */
 int enterGestureMode(int reload)
 {
-	int res, ret;
-
-	res = fts_disableInterrupt();
-	if (res < OK) {
-		logError(1, "%s enterGestureMode: ERROR %08X\n", tag,
-			 res | ERROR_DISABLE_INTER);
-		return res | ERROR_DISABLE_INTER;
-	}
+	int res;
 
 	if (reload == 1 || refreshGestureMask == 1) {
 		res = enableGesture(NULL, 0);
@@ -267,32 +260,13 @@ int enterGestureMode(int reload)
 				1,
 				"%s enterGestureMode: enableGesture ERROR %08X\n",
 				tag, res);
-			goto END;
+			return res;
 		}
 
 		refreshGestureMask = 0;
 	}
 
-	res = setScanMode(SCAN_MODE_LOW_POWER, 0);
-	if (res < OK) {
-		logError(1,
-			 "%s enterGestureMode: enter gesture mode ERROR %08X\n",
-			 tag, res);
-		goto END;
-	}
-
-	res = OK;
-END:
-	ret = fts_enableInterrupt();
-	if (ret < OK) {
-		logError(
-			1,
-			"%s enterGestureMode: fts_enableInterrupt ERROR %08X\n",
-			tag, res | ERROR_ENABLE_INTER);
-		res |= ret | ERROR_ENABLE_INTER;
-	}
-
-	return res;
+	return setScanMode(SCAN_MODE_LOW_POWER, 0);
 }
 
 /**

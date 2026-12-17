@@ -187,7 +187,6 @@ typedef void (*event_dispatch_handler_t)(struct fts_ts_info *info,
   * - dev             Pointer to the structure device \n
   * - client          client structure \n
   * - input_dev       Input device structure \n
-  * - event_wq        Event queue for work thread \n
   * - event_dispatch_table  Event dispatch table handlers \n
   * - attrs           SysFS attributes \n
   * - mode            Device operating mode (bitmask) \n
@@ -200,8 +199,6 @@ typedef void (*event_dispatch_handler_t)(struct fts_ts_info *info,
   * - vdd_reg         DVDD power regulator \n
   * - avdd_reg        AVDD power regulator \n
   * - resume_bit      Indicate if screen off/on \n
-  * - notifier        Used for be notified from a suspend/resume event \n
-  * - sensor_sleep    true suspend was called, false resume was called \n
   * - input_report_mutex  mutex for handling the pressure of keys \n
   * - series_of_switches  to store the enabling status of a particular feature
   * from the host \n
@@ -214,12 +211,6 @@ struct fts_ts_info {
 	struct spi_device *client; /* /< SPI client structure */
 #endif
 	struct input_dev *input_dev; /* /< Input device structure */
-
-	struct work_struct suspend_work; /* /< Suspend work thread */
-	struct work_struct resume_work; /* /< Resume work thread */
-	struct workqueue_struct *event_wq; /* /< Workqueue used for event
-						 * handler, suspend and resume
-						 * work threads */
 
 	event_dispatch_handler_t *event_dispatch_table; /* /< Event dispatch
 							 * table handlers */
@@ -241,11 +232,6 @@ struct fts_ts_info {
 	struct regulator *avdd_reg; /* /< AVDD power regulator */
 
 	int resume_bit; /* /< Indicate if screen off/on */
-
-	struct notifier_block notifier; /* /< Used for be notified from a
-					 * suspend/resume event */
-	bool sensor_sleep; /* /< if true suspend was called while if false
-				 * resume was called */
 
 	struct pinctrl *ts_pinctrl;
 	struct pinctrl_state *pinctrl_state_active;

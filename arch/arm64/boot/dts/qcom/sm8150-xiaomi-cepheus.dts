@@ -792,7 +792,7 @@
 		fts,x-max = <1080>;
 		fts,y-max = <2340>;
 
-		pinctrl-names = "active", "suspend";
+		pinctrl-names = "default", "sleep";
 		pinctrl-0 = <&touch_int_default &touch_reset_default>;
 		pinctrl-1 = <&touch_int_sleep &touch_reset_sleep>;
 	};

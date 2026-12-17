@@ -173,25 +173,12 @@ int errorHandler(u8 *event, int size)
 					"%s errorHandler: Error performing powercycle ERROR %08X\n",
 					tag, res);
 
-			res = fts_system_reset();
-			if (res < OK)
-				logError(
-					1,
-					"%s errorHandler: Cannot reset the device ERROR %08X\n",
-					tag, res);
-			res = (ERROR_HANDLER_STOP_PROC | res);
-			break;
+			/* The owner of pollForEvent() retries the reset. */
+			return ERROR_HANDLER_STOP_PROC;
 
-		case EVT_TYPE_ERROR_WATCHDOG: /* watchdog */
+		case EVT_TYPE_ERROR_WATCHDOG:
 			dumpErrorInfo(NULL, 0);
-			res = fts_system_reset();
-			if (res < OK)
-				logError(
-					1,
-					"%s errorHandler: Cannot reset the device ERROR %08X\n",
-					tag, res);
-			res = (ERROR_HANDLER_STOP_PROC | res);
-			break;
+			return ERROR_HANDLER_STOP_PROC;
 
 		case EVT_TYPE_ERROR_ITO_FORCETOGND:
 			logError(1, "%s errorHandler: Force Short to GND!\n",

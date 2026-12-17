@@ -38,7 +38,6 @@
 #include <linux/string.h>
 #include <linux/delay.h>
 #include <linux/ctype.h>
-#include <linux/of_gpio.h>
 
 #ifdef I2C_INTERFACE
 #include <linux/i2c.h>
@@ -139,7 +138,16 @@ struct spi_device *getClient()
 }
 #endif
 
-/****************** New I2C API *********************/
+#ifdef I2C_INTERFACE
+static int fts_i2c_transfer(struct i2c_msg *msgs, int count)
+{
+	int ret = i2c_transfer(getClient()->adapter, msgs, count);
+
+	if (ret < 0)
+		return ret;
+	return ret == count ? 0 : -EIO;
+}
+#endif
 
 /**
   * Perform a direct bus read
@@ -177,7 +185,7 @@ int fts_read(u8 *outBuf, int byteToRead)
 		return ERROR_BUS_O;
 	while (retry < I2C_RETRY && ret < OK) {
 #ifdef I2C_INTERFACE
-		ret = i2c_transfer(getClient()->adapter, I2CMsg, 1);
+		ret = fts_i2c_transfer(I2CMsg, ARRAY_SIZE(I2CMsg));
 #else
 		ret = spi_sync(getClient(), &msg);
 #endif
@@ -247,7 +255,7 @@ int fts_writeRead(u8 *cmd, int cmdLength, u8 *outBuf, int byteToRead)
 
 	while (retry < I2C_RETRY && ret < OK) {
 #ifdef I2C_INTERFACE
-		ret = i2c_transfer(getClient()->adapter, I2CMsg, 2);
+		ret = fts_i2c_transfer(I2CMsg, ARRAY_SIZE(I2CMsg));
 #else
 		ret = spi_sync(getClient(), &msg);
 #endif
@@ -298,7 +306,7 @@ int fts_write(u8 *cmd, int cmdLength)
 		return ERROR_BUS_O;
 	while (retry < I2C_RETRY && ret < OK) {
 #ifdef I2C_INTERFACE
-		ret = i2c_transfer(getClient()->adapter, I2CMsg, 1);
+		ret = fts_i2c_transfer(I2CMsg, ARRAY_SIZE(I2CMsg));
 #else
 		ret = spi_sync(getClient(), &msg);
 #endif
@@ -352,7 +360,7 @@ int fts_writeFwCmd(u8 *cmd, int cmdLength)
 	resetErrorList();
 	while (retry < I2C_RETRY && (ret < OK || ret2 < OK)) {
 #ifdef I2C_INTERFACE
-		ret = i2c_transfer(getClient()->adapter, I2CMsg, 1);
+		ret = fts_i2c_transfer(I2CMsg, ARRAY_SIZE(I2CMsg));
 #else
 		ret = spi_sync(getClient(), &msg);
 #endif
@@ -442,7 +450,7 @@ int fts_writeThenWriteRead(u8 *writeCmd1, int writeCmdLength, u8 *readCmd1,
 		return ERROR_BUS_O;
 	while (retry < I2C_RETRY && ret < OK) {
 #ifdef I2C_INTERFACE
-		ret = i2c_transfer(getClient()->adapter, I2CMsg, 3);
+		ret = fts_i2c_transfer(I2CMsg, ARRAY_SIZE(I2CMsg));
 #else
 		ret = spi_sync(getClient(), &msg);
 #endif

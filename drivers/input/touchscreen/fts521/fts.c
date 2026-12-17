@@ -1316,6 +1316,8 @@ static void fts_enter_pointer_event_handler(struct fts_ts_info *info,
 
 	touchType = event[1] & 0x0F;
 	touchId = (event[1] & 0xF0) >> 4;
+	if (touchId >= TOUCH_ID_MAX)
+		return;
 
 	x = (((int)event[3] & 0x0F) << 8) | (event[2]);
 	y = ((int)event[4] << 4) | ((event[3] & 0xF0) >> 4);
@@ -1325,10 +1327,10 @@ static void fts_enter_pointer_event_handler(struct fts_ts_info *info,
 			 * should be 0 */
 
 	if (x >= info->board->x_max)
-		x = info->board->x_max;
+		x = info->board->x_max - 1;
 
 	if (y >= info->board->y_max)
-		y = info->board->y_max;
+		y = info->board->y_max - 1;
 
 	input_mt_slot(info->input_dev, touchId);
 	switch (touchType) {
@@ -1407,6 +1409,8 @@ static void fts_leave_pointer_event_handler(struct fts_ts_info *info,
 
 	touchType = event[1] & 0x0F;
 	touchId = (event[1] & 0xF0) >> 4;
+	if (touchId >= TOUCH_ID_MAX)
+		return;
 
 	input_mt_slot(info->input_dev, touchId);
 	switch (touchType) {
@@ -1477,10 +1481,11 @@ static void fts_error_event_handler(struct fts_ts_info *info,
 	{ /* before reset clear all slot */
 		release_all_touches(info);
 
-		fts_chip_powercycle(info);
-
-		error = fts_system_reset();
-		error |= fts_mode_handler(info, 0);
+		error = fts_chip_powercycle(info);
+		if (!error)
+			error = fts_system_reset();
+		if (!error)
+			error = fts_mode_handler(info, 0);
 		if (error < OK)
 			logError(1,
 				 "%s %s Cannot restore the device ERROR %08X\n",
@@ -1494,7 +1499,8 @@ static void fts_error_event_handler(struct fts_ts_info *info,
 		/* before reset clear all slots */
 		release_all_touches(info);
 		error = fts_system_reset();
-		error |= fts_mode_handler(info, 0);
+		if (!error)
+			error = fts_mode_handler(info, 0);
 		if (error < OK)
 			logError(1,
 				 "%s %s Cannot reset the device ERROR %08X\n",
@@ -1986,14 +1992,7 @@ static irqreturn_t fts_event_handler(int irq, void *ts_info)
 }
 /** @}*/
 
-/**
-  *	Implement the initialization flow of the IC that should be
-  *executed at every boot up.
-  *	The function perform a fw update of the IC in case of crc error or a new
-  *fw version and then understand if the IC need to be re-initialized again.
-  *	@return  OK if success or an error code which specify the type of error
-  *	encountered
-  */
+/* Check controller configuration before handing the FIFO to the IRQ thread. */
 static int fts_init_flow(struct fts_ts_info *info)
 {
 	u8 error_to_search[4] = { EVT_TYPE_ERROR_CRC_CX_HEAD,
@@ -2006,87 +2005,37 @@ static int fts_init_flow(struct fts_ts_info *info)
 
 	logError(0, "%s %s: Verifying if CX CRC Error...\n", tag, __func__);
 	ret = fts_system_reset();
-	if (ret >= OK) {
-		ret = pollForErrorType(error_to_search, 4);
-		if (ret < OK) {
-			logError(0, "%s %s: No CX CRC Error Found!\n", tag,
-				 __func__);
-			logError(0, "%s %s: Verifying if Panel CRC Error...\n",
-				 tag, __func__);
-			error_to_search[0] = EVT_TYPE_ERROR_CRC_PANEL_HEAD;
-			error_to_search[1] = EVT_TYPE_ERROR_CRC_PANEL;
-			ret = pollForErrorType(error_to_search, 2);
-			if (ret < OK) {
-				logError(0,
-					 "%s %s: No Panel CRC Error Found!\n",
-					 tag, __func__);
-				init_type = 0;
-			} else {
-				logError(
-					1,
-					"%s %s: Panel CRC Error FOUND! CRC ERROR = %02X\n",
-					tag, __func__, ret);
-				init_type = SPECIAL_PANEL_INIT;
-			}
-		} else {
-			logError(
-				1,
-				"%s %s: CX CRC Error FOUND! CRC ERROR = %02X\n",
-				tag, __func__, ret);
-			logError(1, "%s %s: Select Full Panel Init...\n", tag,
-				 __func__);
-			init_type = SPECIAL_FULL_PANEL_INIT;
-		}
-	} else
-		logError(
-			1,
-			"%s %s: Error while executing system reset! ERROR %08X\n",
-			tag, __func__, ret); /* better skip initialization
-						 * because the real state is
-						 * unknown */
+	if (ret < OK)
+		return ret;
 
-	if (init_type != SPECIAL_FULL_PANEL_INIT) {
-#ifdef PRE_SAVED_METHOD
-		if ((systemInfo.u8_cfgAfeVer != systemInfo.u8_cxAfeVer)) {
-			init_type = SPECIAL_FULL_PANEL_INIT;
-			logError(
-				0,
-				"%s %s: Different CX AFE Ver: %02X != %02X or invalid MpFlag = %02X... Execute FULL Panel Init!\n",
-				tag, __func__, systemInfo.u8_cfgAfeVer,
-				systemInfo.u8_cxAfeVer, systemInfo.u8_mpFlag);
-		} else
-#endif
-			if (systemInfo.u8_cfgAfeVer !=
-			    systemInfo.u8_panelCfgAfeVer) {
+	ret = pollForErrorType(error_to_search, ARRAY_SIZE(error_to_search));
+	if (ret >= OK) {
+		dev_warn(info->dev, "CX CRC error %#x\n", ret);
+		init_type = SPECIAL_FULL_PANEL_INIT;
+	} else {
+		error_to_search[0] = EVT_TYPE_ERROR_CRC_PANEL_HEAD;
+		error_to_search[1] = EVT_TYPE_ERROR_CRC_PANEL;
+		ret = pollForErrorType(error_to_search, 2);
+		if (ret >= OK) {
+			dev_warn(info->dev, "Panel CRC error %#x\n", ret);
 			init_type = SPECIAL_PANEL_INIT;
-			logError(
-				0,
-				"%s %s: Different Panel AFE Ver: %02X != %02X... Execute Panel Init!\n",
-				tag, __func__, systemInfo.u8_cfgAfeVer,
-				systemInfo.u8_panelCfgAfeVer);
-		} else
-			init_type = 0;
+		}
 	}
 
-	if (init_type != 0) { /* initialization status not correct or
-					 * after FW complete update, do
-					 * initialization. */
+#ifdef PRE_SAVED_METHOD
+	if (systemInfo.u8_cfgAfeVer != systemInfo.u8_cxAfeVer)
+		init_type = SPECIAL_FULL_PANEL_INIT;
+#endif
+	if (!init_type && systemInfo.u8_cfgAfeVer != systemInfo.u8_panelCfgAfeVer)
+		init_type = SPECIAL_PANEL_INIT;
+
+	if (init_type) {
 		error = fts_chip_initialization(info, init_type);
 		if (error < OK)
-			logError(
-				1,
-				"%s %s Cannot initialize the chip ERROR %08X\n",
-				tag, __func__, error);
+			return error;
 	}
 
-	error = fts_init_sensing(info);
-	if (error < OK)
-		logError(
-			1,
-			"%s Cannot initialize the hardware device ERROR %08X\n",
-			tag, error);
-
-	return error;
+	return fts_init_sensing(info);
 }
 
 /**
@@ -2277,6 +2226,8 @@ static int fts_init(struct fts_ts_info *info)
 	logError(0, "%s Reading chip id\n", tag);
 	error = fts_writeReadU8UX(FTS_CMD_HW_REG_R, ADDR_SIZE_HW_REG,
 				  ADDR_DCHIP_ID, readData, 2, DUMMY_FIFO);
+	if (error < OK)
+		return error;
 	logError(1, "%s chip id: %02X %02X!\n", tag, readData[0], readData[1]);
 
 	if ((readData[0] != DCHIP_ID_0) || (readData[1] != DCHIP_ID_1)) {
@@ -2286,28 +2237,10 @@ static int fts_init(struct fts_ts_info *info)
 		logError(0, "%s chip id read successful!\n", tag);
 
 	error = fts_system_reset();
-	if (error < OK && isI2cError(error)) {
-		logError(1, "%s Cannot reset the device! ERROR %08X\n", tag,
-			 error);
+	if (error < OK)
 		return error;
-	} else {
-		if (error == (ERROR_TIMEOUT | ERROR_SYSTEM_RESET_FAIL)) {
-			logError(0, "%s Setting default Sys INFO!\n", tag);
-			error = defaultSysInfo(0);
-		} else {
-			error = readSysInfo(0); /* system reset OK */
-			if (error < OK) {
-				if (!isI2cError(error))
-					error = OK;
-				logError(
-					1,
-					"%s Cannot read Sys Info! ERROR %08X\n",
-					tag, error);
-			}
-		}
-	}
 
-	return error;
+	return readSysInfo(0);
 }
 
 /**
@@ -3050,14 +2983,19 @@ static int fts_probe(struct spi_device *client)
 	info->resume_bit = 1;
 
 	logError(0, "%s Init Core Lib:\n", tag);
-	initCore(info);
+	error = initCore(info);
+	if (error < OK) {
+		error = -EIO;
+		goto ProbeErrorExit_6;
+	}
 	/* init hardware device */
 	logError(1, "%s Device Initialization:\n", tag);
 	error = fts_init(info);
 	if (error < OK) {
 		logError(1, "%s Cannot initialize the device ERROR %08X\n", tag,
 			 error);
-		error = -ENODEV;
+		if (error < -MAX_ERRNO)
+			error = -EIO;
 		goto ProbeErrorExit_6;
 	}
 
@@ -3066,7 +3004,8 @@ static int fts_probe(struct spi_device *client)
 	if (error < OK) {
 		logError(1, "%s Cannot execute init flow ERROR %08X\n", tag,
 			 error);
-		error = -ENODEV;
+		if (error < -MAX_ERRNO)
+			error = -EIO;
 		goto ProbeErrorExit_6;
 	}
 

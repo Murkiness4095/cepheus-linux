@@ -6,6 +6,7 @@
 /dts-v1/;
 
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/leds/common.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
 #include <dt-bindings/input/input.h>
@@ -849,6 +850,20 @@
 		compatible = "qcom,pmic-glink";
 		#address-cells = <1>;
 		#size-cells = <0>;
+	};
+};
+
+/* 手电筒：PM8150L 的闪充 LED 控制器，Denial 从 /sys/class/leds 发现 */
+&pm8150l_flash {
+	status = "okay";
+
+	led-0 {
+		function = LED_FUNCTION_FLASH;
+		color = <LED_COLOR_ID_WHITE>;
+		led-sources = <1>, <2>;
+		led-max-microamp = <300000>;
+		flash-max-microamp = <1500000>;
+		flash-max-timeout-us = <1280000>;
 	};
 };
 

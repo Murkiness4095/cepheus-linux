@@ -31,7 +31,10 @@ struct ea8076 {
 	struct mipi_dsi_device *dsi;
 	struct gpio_desc *reset_gpio;
 
-	/* 亮度合并：拖动时只发最后一次，避免刷屏太快打断面板扫描 */
+	/*
+	 * 亮度合并：拖动时按帧节流，始终发送最新值。既不会每条输入事件都
+	 * 写一次 DCS，也不会像防抖那样等停手后才生效。
+	 */
 	struct delayed_work bl_work;
 	struct mutex bl_lock;
 	u16 bl_pending;
@@ -129,6 +132,10 @@ static int ea8076_unprepare(struct drm_panel *panel)
 {
 	struct ea8076 *ctx = to_ea8076(panel);
 
+	mutex_lock(&ctx->bl_lock);
+	ctx->bl_pending = ctx->bl_current;
+	ctx->bl_queued = false;
+	mutex_unlock(&ctx->bl_lock);
 	cancel_delayed_work_sync(&ctx->bl_work);
 
 	ea8076_off(ctx);
@@ -197,125 +204,73 @@ static const struct drm_panel_funcs ea8076_panel_funcs = {
 	.get_modes = ea8076_get_modes,
 };
 
-#define EA8076_BL_STEP_MS	20
-#define EA8076_BL_MIN_STEP	8
+#define EA8076_BL_MIN_INTERVAL_MS	16
 
-/* v125: 亮度策略运行时可调，刷一次即可现场找「柔和又不闪」的临界值。
- * wb_debounce_ms : 停手后多久发第一条 DCS（0=立即，默认 80ms）
- * wb_step_ms     : 0=一次跳到目标；>0=每步间隔（ms），做分步渐变
- * wb_step_delta  : 每步最大亮度变化量
- * 都在 /sys/class/backlight/ae94000.dsi.0/ 下，可 root 写入。
+/*
+ * 两条 DCS 0x51 之间至少间隔的时间，默认一帧（16ms @60Hz）。
+ * 运行时可在 /sys/class/backlight/ae94000.dsi.0/wb_min_interval_ms 调整。
  */
-static unsigned int wb_debounce_ms = 80;
-static unsigned int wb_step_ms = 0;
-static unsigned int wb_step_delta = 64;
+static unsigned int wb_min_interval_ms = EA8076_BL_MIN_INTERVAL_MS;
 
-static ssize_t wb_debounce_ms_show(struct device *dev,
+static ssize_t wb_min_interval_ms_show(struct device *dev,
 	struct device_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "%u\n", READ_ONCE(wb_debounce_ms));
+	return sysfs_emit(buf, "%u\n", READ_ONCE(wb_min_interval_ms));
 }
-static ssize_t wb_debounce_ms_store(struct device *dev,
+static ssize_t wb_min_interval_ms_store(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t count)
 {
 	unsigned int v;
 	int ret = kstrtouint(buf, 0, &v);
-	if (ret || v > 2000)
+	if (ret || v > 200)
 		return -EINVAL;
-	WRITE_ONCE(wb_debounce_ms, v);
+	WRITE_ONCE(wb_min_interval_ms, v);
 	return count;
 }
-static DEVICE_ATTR_RW(wb_debounce_ms);
-
-static ssize_t wb_step_ms_show(struct device *dev,
-	struct device_attribute *attr, char *buf)
-{
-	return sysfs_emit(buf, "%u\n", READ_ONCE(wb_step_ms));
-}
-static ssize_t wb_step_ms_store(struct device *dev,
-	struct device_attribute *attr, const char *buf, size_t count)
-{
-	unsigned int v;
-	int ret = kstrtouint(buf, 0, &v);
-	if (ret || v > 2000)
-		return -EINVAL;
-	WRITE_ONCE(wb_step_ms, v);
-	return count;
-}
-static DEVICE_ATTR_RW(wb_step_ms);
-
-static ssize_t wb_step_delta_show(struct device *dev,
-	struct device_attribute *attr, char *buf)
-{
-	return sysfs_emit(buf, "%u\n", READ_ONCE(wb_step_delta));
-}
-static ssize_t wb_step_delta_store(struct device *dev,
-	struct device_attribute *attr, const char *buf, size_t count)
-{
-	unsigned int v;
-	int ret = kstrtouint(buf, 0, &v);
-	if (ret || v == 0 || v > 2047)
-		return -EINVAL;
-	WRITE_ONCE(wb_step_delta, v);
-	return count;
-}
-static DEVICE_ATTR_RW(wb_step_delta);
+static DEVICE_ATTR_RW(wb_min_interval_ms);
 
 static void ea8076_bl_work(struct work_struct *work)
 {
 	struct ea8076 *ctx = container_of(to_delayed_work(work), struct ea8076, bl_work);
 	struct mipi_dsi_device *dsi = ctx->dsi;
-	unsigned int step_ms = READ_ONCE(wb_step_ms);
-	unsigned int delta = READ_ONCE(wb_step_delta);
-	u16 target, cur, next, diff;
-	bool again = false;
-	
+	unsigned int interval = READ_ONCE(wb_min_interval_ms);
+	u16 target;
+	int ret = 0;
+
 	mutex_lock(&ctx->bl_lock);
 	target = ctx->bl_pending;
-	cur = ctx->bl_current;
-	
-	if (cur != target) {
-		diff = (target > cur) ? (target - cur) : (cur - target);
-		if (step_ms && delta && diff > delta)
-			next = (target > cur) ? (cur + delta) : (cur - delta);
-		else
-			next = target;
-		
-		int ret;
-
-		ret = mipi_dsi_dcs_set_display_brightness_large(dsi, next);
+	if (target != ctx->bl_current) {
+		ret = mipi_dsi_dcs_set_display_brightness_large(dsi, target);
 		if (ret == 0)
-			ctx->bl_current = next;
+			ctx->bl_current = target;
 		else
-			dev_err_ratelimited(&dsi->dev, "Failed to set brightness %u: %d\n", next, ret);
-
-		again = step_ms && (ctx->bl_current != target);
+			dev_err_ratelimited(&dsi->dev,
+				"Failed to set brightness %u: %d\n", target, ret);
 	}
-	ctx->bl_queued = again;
-	if (again)
-		schedule_delayed_work(&ctx->bl_work, msecs_to_jiffies(step_ms));
+
+	if (ctx->bl_pending != ctx->bl_current) {
+		if (ret == 0)
+			schedule_delayed_work(&ctx->bl_work, msecs_to_jiffies(interval));
+		else
+			ctx->bl_queued = false;
+	} else {
+		ctx->bl_queued = false;
+	}
 	mutex_unlock(&ctx->bl_lock);
 }
 
 static int ea8076_bl_update_status(struct backlight_device *bl)
 {
 	struct ea8076 *ctx = bl_get_data(bl);
-	unsigned int deb = READ_ONCE(wb_debounce_ms);
-	unsigned int step = READ_ONCE(wb_step_ms);
-	
+
 	mutex_lock(&ctx->bl_lock);
 	ctx->bl_pending = backlight_get_brightness(bl);
-	if (step == 0) {
-		/* 单次跳变模式：每次写入都把定时器推后，停手后发 1 条 DCS */
+	if (!ctx->bl_queued) {
 		ctx->bl_queued = true;
-		mod_delayed_work(system_wq, &ctx->bl_work, msecs_to_jiffies(deb));
-	} else if (!ctx->bl_queued) {
-		/* 渐变模式：立即起步，后续由 work 自己按 step_ms 继续 */
-		ctx->bl_queued = true;
-		mod_delayed_work(system_wq, &ctx->bl_work, 0);
+		schedule_delayed_work(&ctx->bl_work, 0);
 	}
 	mutex_unlock(&ctx->bl_lock);
-	
+
 	return 0;
 }
 
@@ -364,6 +319,7 @@ static int ea8076_probe(struct mipi_dsi_device *dsi)
 
 	ctx->dsi = dsi;
 	ctx->bl_current = 1023;
+	ctx->bl_pending = ctx->bl_current;
 	mutex_init(&ctx->bl_lock);
 	INIT_DELAYED_WORK(&ctx->bl_work, ea8076_bl_work);
 	mipi_dsi_set_drvdata(dsi, ctx);
@@ -379,9 +335,7 @@ static int ea8076_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
 					"Failed to create backlight\n");
 
-	(void)device_create_file(&ctx->panel.backlight->dev, &dev_attr_wb_debounce_ms);
-	(void)device_create_file(&ctx->panel.backlight->dev, &dev_attr_wb_step_ms);
-	(void)device_create_file(&ctx->panel.backlight->dev, &dev_attr_wb_step_delta);
+	(void)device_create_file(&ctx->panel.backlight->dev, &dev_attr_wb_min_interval_ms);
 
 	drm_panel_add(&ctx->panel);
 

@@ -184,9 +184,7 @@ static int ea8076_enable(struct drm_panel *panel)
 	if (ret)
 		return ret;
 
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, ctx->bl_current);
-	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
 	return 0;
 }
@@ -283,11 +281,14 @@ static void ea8076_bl_work(struct work_struct *work)
 		else
 			next = target;
 		
-		dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-		if (mipi_dsi_dcs_set_display_brightness_large(dsi, next) == 0)
+		int ret;
+
+		ret = mipi_dsi_dcs_set_display_brightness_large(dsi, next);
+		if (ret == 0)
 			ctx->bl_current = next;
-		dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-		
+		else
+			dev_err_ratelimited(&dsi->dev, "Failed to set brightness %u: %d\n", next, ret);
+
 		again = step_ms && (ctx->bl_current != target);
 	}
 	ctx->bl_queued = again;

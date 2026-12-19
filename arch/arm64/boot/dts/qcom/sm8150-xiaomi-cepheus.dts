@@ -898,7 +898,7 @@
 	pinctrl-0 = <&qup_uart13_ctsrx>, <&qup_uart13_rts>, <&qup_uart13_tx>;
 
 	bluetooth {
-		compatible = "qcom,wcn3990-bt";
+		compatible = "qcom,wcn3998-bt";
 
 		local-bd-address = [39 90 21 74 07 00];
 		vddio-supply = <&vreg_l1a_0p75>;

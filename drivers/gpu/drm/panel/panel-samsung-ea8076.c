@@ -355,6 +355,14 @@ static void ea8076_remove(struct mipi_dsi_device *dsi)
 	drm_panel_remove(&ctx->panel);
 }
 
+static void ea8076_shutdown(struct mipi_dsi_device *dsi)
+{
+	struct ea8076 *ctx = mipi_dsi_get_drvdata(dsi);
+
+	drm_panel_disable(&ctx->panel);
+	drm_panel_unprepare(&ctx->panel);
+}
+
 static const struct of_device_id ea8076_of_match[] = {
 	{ .compatible = "samsung,ea8076" },
 	{ /* sentinel */ }
@@ -364,6 +372,7 @@ MODULE_DEVICE_TABLE(of, ea8076_of_match);
 static struct mipi_dsi_driver ea8076_driver = {
 	.probe = ea8076_probe,
 	.remove = ea8076_remove,
+	.shutdown = ea8076_shutdown,
 	.driver = {
 		.name = "panel-samsung-ea8076",
 		.of_match_table = ea8076_of_match,

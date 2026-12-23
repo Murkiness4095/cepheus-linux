@@ -315,7 +315,13 @@ struct fastrpc_user {
 /* Extract SMMU PA from consolidated IOVA */
 static inline dma_addr_t fastrpc_ipa_to_dma_addr(struct fastrpc_channel_ctx *cctx, dma_addr_t iova)
 {
-	if (!cctx->soc_data->sid_pos)
+	/*
+	 * Buffer teardown runs from a workqueue and can outlive the channel
+	 * context during shutdown. Without soc_data there is no SID to strip,
+	 * and dereferencing it here oopsed the kernel so the phone never
+	 * powered off.
+	 */
+	if (!cctx || !cctx->soc_data || !cctx->soc_data->sid_pos)
 		return 0;
 	return iova & GENMASK_ULL(cctx->soc_data->sid_pos - 1, 0);
 }
@@ -414,8 +420,26 @@ static int fastrpc_map_lookup(struct fastrpc_user *fl, int fd,
 
 static void fastrpc_buf_free(struct fastrpc_buf *buf)
 {
-	dma_free_coherent(buf->dev, buf->size, buf->virt,
-			  fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr));
+	/*
+	 * The context release runs from a workqueue and can race with the
+	 * fastrpc driver teardown during shutdown, which leaves buf->virt
+	 * already freed. dma_free_coherent() then dereferences a stale/NULL
+	 * pointer and oopses, so the system never reaches power-off.
+	 * Only free what this buffer still owns.
+	 */
+	if (!buf)
+		return;
+
+	if (buf->virt) {
+		dma_addr_t dma_addr = buf->dma_addr;
+
+		if (buf->fl)
+			dma_addr = fastrpc_ipa_to_dma_addr(buf->fl->cctx, buf->dma_addr);
+
+		dma_free_coherent(buf->dev, buf->size, buf->virt, dma_addr);
+		buf->virt = NULL;
+	}
+
 	kfree(buf);
 }
 

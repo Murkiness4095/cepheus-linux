@@ -283,6 +283,14 @@ struct qcom_battmgr_status {
 
 	unsigned int discharge_time;
 	unsigned int charge_time;
+
+	/* Set when the firmware answered the last request for the value. */
+	bool status_valid;
+	bool percent_valid;
+	bool voltage_now_valid;
+	bool current_now_valid;
+	bool power_now_valid;
+	bool temperature_valid;
 };
 
 struct qcom_battmgr_ac {
@@ -332,6 +340,8 @@ struct qcom_battmgr {
 	struct qcom_battmgr_wireless wireless;
 
 	struct work_struct enable_work;
+
+	struct power_supply_config psy_cfg;
 
 	/*
 	 * @lock is used to prevent concurrent power supply requests to the
@@ -529,6 +539,8 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
+		if (!battmgr->status.status_valid)
+			return -ENODATA;
 		val->intval = battmgr->status.status;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
@@ -553,15 +565,21 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 		val->intval = battmgr->info.voltage_max;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		if (!battmgr->status.voltage_now_valid)
+			return -ENODATA;
 		val->intval = battmgr->status.voltage_now;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
 		val->intval = battmgr->status.voltage_ocv;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		if (!battmgr->status.current_now_valid)
+			return -ENODATA;
 		val->intval = battmgr->status.current_now;
 		break;
 	case POWER_SUPPLY_PROP_POWER_NOW:
+		if (!battmgr->status.power_now_valid)
+			return -ENODATA;
 		val->intval = battmgr->status.power_now;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
@@ -608,11 +626,14 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 		val->intval = battmgr->status.capacity;
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
-		if (battmgr->status.percent == (unsigned int)-1)
+		if (!battmgr->status.percent_valid ||
+		    battmgr->status.percent == (unsigned int)-1)
 			return -ENODATA;
 		val->intval = battmgr->status.percent;
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
+		if (!battmgr->status.temperature_valid)
+			return -ENODATA;
 		val->intval = battmgr->status.temperature;
 		break;
 	case POWER_SUPPLY_PROP_INTERNAL_RESISTANCE:
@@ -1208,13 +1229,16 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 	case NOTIF_BAT_STATUS:
 	case NOTIF_BAT_PROPERTY:
 	case NOTIF_BAT_CHARGING_STATE:
-		power_supply_changed(battmgr->bat_psy);
+		if (battmgr->bat_psy)
+			power_supply_changed(battmgr->bat_psy);
 		break;
 	case NOTIF_USB_PROPERTY:
-		power_supply_changed(battmgr->usb_psy);
+		if (battmgr->usb_psy)
+			power_supply_changed(battmgr->usb_psy);
 		break;
 	case NOTIF_WLS_PROPERTY:
-		power_supply_changed(battmgr->wls_psy);
+		if (battmgr->wls_psy)
+			power_supply_changed(battmgr->wls_psy);
 		break;
 	default:
 		dev_err(battmgr->dev, "unknown notification: %#x\n", notification);
@@ -1399,6 +1423,13 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			}
 
 			battmgr->error = le32_to_cpu(resp->intval.result);
+			/*
+			 * The firmware answers EINVAL for properties it does not
+			 * know. Report those as missing data: UPower treats an
+			 * EINVAL battery as present with zero values.
+			 */
+			if (battmgr->error == -EINVAL)
+				battmgr->error = -ENODATA;
 			if (battmgr->error)
 				goto out_complete;
 		}
@@ -1406,6 +1437,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 		switch (property) {
 		case BATT_STATUS:
 			battmgr->status.status = le32_to_cpu(resp->intval.value);
+			battmgr->status.status_valid = true;
 			break;
 		case BATT_HEALTH:
 			battmgr->status.health = le32_to_cpu(resp->intval.value);
@@ -1418,6 +1450,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			break;
 		case BATT_CAPACITY:
 			battmgr->status.percent = le32_to_cpu(resp->intval.value) / 100;
+			battmgr->status.percent_valid = true;
 			break;
 		case BATT_SOH:
 			battmgr->status.soh_percent = le32_to_cpu(resp->intval.value);
@@ -1427,16 +1460,19 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			break;
 		case BATT_VOLT_NOW:
 			battmgr->status.voltage_now = le32_to_cpu(resp->intval.value);
+			battmgr->status.voltage_now_valid = true;
 			break;
 		case BATT_VOLT_MAX:
 			battmgr->info.voltage_max = le32_to_cpu(resp->intval.value);
 			break;
 		case BATT_CURR_NOW:
 			battmgr->status.current_now = le32_to_cpu(resp->intval.value);
+			battmgr->status.current_now_valid = true;
 			break;
 		case BATT_TEMP:
 			val = le32_to_cpu(resp->intval.value);
 			battmgr->status.temperature = DIV_ROUND_CLOSEST(val, 10);
+			battmgr->status.temperature_valid = true;
 			break;
 		case BATT_TECHNOLOGY:
 			battmgr->info.technology = le32_to_cpu(resp->intval.value);
@@ -1467,6 +1503,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			break;
 		case BATT_POWER_NOW:
 			battmgr->status.power_now = le32_to_cpu(resp->intval.value);
+			battmgr->status.power_now_valid = true;
 			break;
 		case BATT_CHG_CTRL_START_THR:
 			battmgr->info.charge_ctrl_start = le32_to_cpu(resp->intval.value);
@@ -1626,7 +1663,6 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 {
 	const struct power_supply_desc *psy_desc;
 	struct power_supply_config psy_cfg_supply = {};
-	struct power_supply_config psy_cfg = {};
 	const struct of_device_id *match;
 	struct qcom_battmgr *battmgr;
 	struct device *dev = &adev->dev;
@@ -1638,8 +1674,8 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 
 	battmgr->dev = dev;
 
-	psy_cfg.drv_data = battmgr;
-	psy_cfg.fwnode = dev_fwnode(&adev->dev);
+	battmgr->psy_cfg.drv_data = battmgr;
+	battmgr->psy_cfg.fwnode = dev_fwnode(&adev->dev);
 
 	psy_cfg_supply.drv_data = battmgr;
 	psy_cfg_supply.fwnode = dev_fwnode(&adev->dev);
@@ -1661,6 +1697,20 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		return dev_err_probe(dev, ret,
 				     "failed to init battery charge control thresholds\n");
 
+	battmgr->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
+						       qcom_battmgr_callback,
+						       qcom_battmgr_pdr_notify,
+						       battmgr);
+	if (IS_ERR(battmgr->client))
+		return PTR_ERR(battmgr->client);
+
+	/*
+	 * pmic_glink_client_register() reports the current service state to
+	 * pdr_notify() synchronously, so service_up already reflects whether the
+	 * battery service exists in the firmware.
+	 */
+	pmic_glink_client_register(battmgr->client);
+
 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
 	    battmgr->variant == QCOM_BATTMGR_X1E80100) {
 		if (battmgr->variant == QCOM_BATTMGR_X1E80100)
@@ -1668,7 +1718,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		else
 			psy_desc = &sc8280xp_bat_psy_desc;
 
-		battmgr->bat_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg);
+		battmgr->bat_psy = devm_power_supply_register(dev, psy_desc, &battmgr->psy_cfg);
 		if (IS_ERR(battmgr->bat_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
 					     "failed to register battery power supply\n");
@@ -1693,30 +1743,27 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		else
 			psy_desc = &sm8350_bat_psy_desc;
 
-		battmgr->bat_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg);
-		if (IS_ERR(battmgr->bat_psy))
-			return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
-					     "failed to register battery power supply\n");
+		/*
+		 * The battery service is not present in every firmware. A battery
+		 * that can never report data is averaged into 0% by UPower and
+		 * hides the real fuel gauge, so register it only when the service
+		 * is up.
+		 */
+		if (battmgr->service_up) {
+			battmgr->bat_psy = devm_power_supply_register(dev, psy_desc, &battmgr->psy_cfg);
+			if (IS_ERR(battmgr->bat_psy))
+				return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
+						     "failed to register battery power supply\n");
+		}
 
 		battmgr->usb_psy = devm_power_supply_register(dev, &sm8350_usb_psy_desc, &psy_cfg_supply);
 		if (IS_ERR(battmgr->usb_psy))
-			return dev_err_probe(dev, PTR_ERR(battmgr->usb_psy),
-					     "failed to register USB power supply\n");
+			battmgr->usb_psy = NULL;
 
 		battmgr->wls_psy = devm_power_supply_register(dev, &sm8350_wls_psy_desc, &psy_cfg_supply);
 		if (IS_ERR(battmgr->wls_psy))
-			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
-					     "failed to register wireless charing power supply\n");
+			battmgr->wls_psy = NULL;
 	}
-
-	battmgr->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
-						       qcom_battmgr_callback,
-						       qcom_battmgr_pdr_notify,
-						       battmgr);
-	if (IS_ERR(battmgr->client))
-		return PTR_ERR(battmgr->client);
-
-	pmic_glink_client_register(battmgr->client);
 
 	return 0;
 }

@@ -275,15 +275,6 @@ static int wcd934x_slim_probe(struct slim_device *sdev)
 	ddata->dev = dev;
 	dev_set_drvdata(dev, ddata);
 
-	/*
-	 * 本地改动（潮水）：枚举在这一驱动绑定之前就完成了，SLIMbus core 早已把
-	 * 本设备标成 SLIM_DEVICE_STATUS_UP；随后 slim_device_probe() 里那次
-	 * update_status(UP) 因为状态没变被直接吞掉，device_status() 回调永不触发，
-	 * codec 也就永远 bring-up 不起来。这里强制压回 DOWN，让紧接着的 UP
-	 * 通知真的走一趟。
-	 */
-	sdev->status = SLIM_DEVICE_STATUS_DOWN;
-
 	return 0;
 
 err_disable_regulators:

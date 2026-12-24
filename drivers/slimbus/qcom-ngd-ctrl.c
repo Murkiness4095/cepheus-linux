@@ -160,6 +160,7 @@ struct qcom_slim_ngd_ctrl {
 	struct slim_framer framer;
 	struct slim_controller ctrl;
 	struct qcom_slim_ngd_qmi qmi;
+	int irq;
 	struct qcom_slim_ngd *ngd;
 	struct device *dev;
 	void __iomem *base;
@@ -1563,7 +1564,6 @@ static void qcom_slim_ngd_qmi_svc_event_deinit(struct qcom_slim_ngd_qmi *qmi)
 	qmi_handle_release(&qmi->svc_event_hdl);
 }
 
-static struct platform_driver qcom_slim_ngd_driver;
 #define QCOM_SLIM_NGD_DRV_NAME	"qcom,slim-ngd"
 
 static const struct of_device_id qcom_slim_ngd_dt_match[] = {
@@ -1665,6 +1665,7 @@ static void slim_pd_status(int state, char *svc_path, void *priv)
 
 	qcom_slim_ngd_ssr_pdr_notify(ctrl, state);
 }
+
 static int of_qcom_slim_ngd_register(struct device *parent,
 				     struct qcom_slim_ngd_ctrl *ctrl)
 {
@@ -1699,17 +1700,18 @@ static int of_qcom_slim_ngd_register(struct device *parent,
 			kfree(ngd);
 			return ret;
 		}
-		ngd->pdev->dev.of_node = node;
+		ngd->pdev->dev.of_node = of_node_get(node);
+		ngd->base = ctrl->base + ngd->id * data->offset +
+					(ngd->id - 1) * data->size;
 		ctrl->ngd = ngd;
 
 		ret = platform_device_add(ngd->pdev);
 		if (ret) {
+			ctrl->ngd = NULL;
 			platform_device_put(ngd->pdev);
 			kfree(ngd);
 			return ret;
 		}
-		ngd->base = ctrl->base + ngd->id * data->offset +
-					(ngd->id - 1) * data->size;
 
 		return 0;
 	}
@@ -1717,42 +1719,117 @@ static int of_qcom_slim_ngd_register(struct device *parent,
 	return -ENODEV;
 }
 
+static void qcom_slim_ngd_remove(struct platform_device *pdev)
+{
+	struct qcom_slim_ngd_ctrl *ctrl = platform_get_drvdata(pdev);
+	struct device *dev = &pdev->dev;
+
+	pdr_handle_release(ctrl->pdr);
+	qcom_unregister_ssr_notifier(ctrl->notifier, &ctrl->nb);
+	qcom_slim_ngd_qmi_svc_event_deinit(&ctrl->qmi);
+	cancel_work_sync(&ctrl->ngd_up_work);
+
+	pm_runtime_disable(dev);
+	/* RX callbacks may still receive capability messages during teardown. */
+	disable_work_sync(&ctrl->m_work);
+	qcom_slim_ngd_enable(ctrl, false);
+	if (ctrl->irq >= 0)
+		devm_free_irq(dev, ctrl->irq, ctrl);
+	qcom_slim_ngd_exit_dma(ctrl);
+	destroy_workqueue(ctrl->mwq);
+}
+
 static int qcom_slim_ngd_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct qcom_slim_ngd_ctrl *ctrl = dev_get_drvdata(dev->parent);
+	struct pdr_service *pds;
 	int ret;
 
 	pr_info("DBGSLIM: ngd_probe 进入\n");
 	ctrl->ctrl.dev = dev;
-
 	platform_set_drvdata(pdev, ctrl);
+
+	ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
+	reinit_completion(&ctrl->qmi_up);
+	INIT_WORK(&ctrl->m_work, qcom_slim_ngd_master_worker);
+	INIT_WORK(&ctrl->ngd_up_work, qcom_slim_ngd_up_worker);
+	ctrl->mwq = create_singlethread_workqueue("ngd_master");
+	if (!ctrl->mwq)
+		return -ENOMEM;
+
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_set_autosuspend_delay(dev, 100);
 	pm_runtime_set_suspended(dev);
 	pm_runtime_enable(dev);
 	pm_runtime_get_noresume(dev);
-	ret = qcom_slim_ngd_qmi_svc_event_init(ctrl);
-	if (ret) {
-		dev_err(&pdev->dev, "QMI service registration failed:%d", ret);
-		return ret;
+
+	if (ctrl->irq >= 0) {
+		ret = devm_request_irq(dev, ctrl->irq, qcom_slim_ngd_interrupt,
+				       IRQF_TRIGGER_HIGH, "slim-ngd", ctrl);
+		if (ret) {
+			dev_err_probe(dev, ret, "Failed to request NGD IRQ\n");
+			goto err_pm;
+		}
 	}
 
-	INIT_WORK(&ctrl->m_work, qcom_slim_ngd_master_worker);
-	INIT_WORK(&ctrl->ngd_up_work, qcom_slim_ngd_up_worker);
-	ctrl->mwq = create_singlethread_workqueue("ngd_master");
-	if (!ctrl->mwq) {
-		dev_err(&pdev->dev, "Failed to start master worker\n");
-		ret = -ENOMEM;
-		goto wq_err;
+	/*
+	 * Service callbacks can run as soon as they are registered. At this
+	 * point the child MMIO, runtime PM and both work items are ready.
+	 */
+	ctrl->nb.notifier_call = qcom_slim_ngd_ssr_notify;
+	ctrl->notifier = qcom_register_ssr_notifier("lpass", &ctrl->nb);
+	if (IS_ERR(ctrl->notifier)) {
+		ret = PTR_ERR(ctrl->notifier);
+		goto err_irq;
+	}
+
+	ctrl->pdr = pdr_handle_alloc(slim_pd_status, ctrl);
+	if (IS_ERR(ctrl->pdr)) {
+		ret = dev_err_probe(dev, PTR_ERR(ctrl->pdr),
+				    "Failed to init PDR handle\n");
+		goto err_ssr;
+	}
+
+	pds = pdr_add_lookup(ctrl->pdr, "avs/audio", "msm/adsp/audio_pd");
+	if (IS_ERR(pds)) {
+		ret = dev_err_probe(dev, PTR_ERR(pds), "PDR lookup failed\n");
+		goto err_pdr;
+	}
+
+	ret = qcom_slim_ngd_qmi_svc_event_init(ctrl);
+	if (ret)
+		goto err_pdr;
+
+	if (force_up) {
+		pr_info("DBGSLIM: force_up 生效，2 秒后自己拉起来\n");
+		msleep(2000);
+		mutex_lock(&ctrl->ssr_lock);
+		ret = qcom_slim_ngd_enable(ctrl, true);
+		mutex_unlock(&ctrl->ssr_lock);
+		pr_info("DBGSLIM: force_up enable ret=%d\n", ret);
+		if (ret) {
+			qcom_slim_ngd_remove(pdev);
+			return ret;
+		}
 	}
 	pr_info("DBGSLIM: ngd_probe 结束（QMI 已注册，等 ADSP）\n");
 
 	return 0;
-wq_err:
-	qcom_slim_ngd_qmi_svc_event_deinit(&ctrl->qmi);
-	if (ctrl->mwq)
-		destroy_workqueue(ctrl->mwq);
+
+err_pdr:
+	pdr_handle_release(ctrl->pdr);
+err_ssr:
+	qcom_unregister_ssr_notifier(ctrl->notifier, &ctrl->nb);
+	cancel_work_sync(&ctrl->ngd_up_work);
+err_irq:
+	disable_work_sync(&ctrl->m_work);
+	if (ctrl->irq >= 0)
+		devm_free_irq(dev, ctrl->irq, ctrl);
+err_pm:
+	pm_runtime_put_noidle(dev);
+	pm_runtime_disable(dev);
+	destroy_workqueue(ctrl->mwq);
 
 	return ret;
 }
@@ -1762,7 +1839,6 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct qcom_slim_ngd_ctrl *ctrl;
 	int ret;
-	struct pdr_service *pds;
 
 	pr_info("DBGSLIM: ctrl_probe 进入\n");
 
@@ -1780,24 +1856,7 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	ret = platform_get_irq(pdev, 0);
 	if (ret < 0)
 		return ret;
-	pr_info("DBGSLIM: 拿到 irq %d，准备 request_irq\n", ret);
-
-	if (noirq) {
-		pr_info("DBGSLIM: noirq=1，不注册中断，先看写寄存器还挂不挂\n");
-		ret = 0;
-		goto skip_irq;
-	}
-	ret = devm_request_irq(dev, ret, qcom_slim_ngd_interrupt,
-			       IRQF_TRIGGER_HIGH, "slim-ngd", ctrl);
-	pr_info("DBGSLIM: request_irq 返回 %d\n", ret);
-	if (ret)
-		return dev_err_probe(&pdev->dev, ret, "request IRQ failed\n");
-
-skip_irq:
-	ctrl->nb.notifier_call = qcom_slim_ngd_ssr_notify;
-	ctrl->notifier = qcom_register_ssr_notifier("lpass", &ctrl->nb);
-	if (IS_ERR(ctrl->notifier))
-		return PTR_ERR(ctrl->notifier);
+	ctrl->irq = noirq ? -1 : ret;
 
 	ctrl->dev = dev;
 	ctrl->framer.rootfreq = SLIM_ROOT_FREQ >> 3;
@@ -1819,63 +1878,18 @@ skip_irq:
 	init_completion(&ctrl->qmi.qmi_comp);
 	init_completion(&ctrl->qmi_up);
 
-	ctrl->pdr = pdr_handle_alloc(slim_pd_status, ctrl);
-	if (IS_ERR(ctrl->pdr)) {
-		ret = dev_err_probe(dev, PTR_ERR(ctrl->pdr),
-				    "Failed to init PDR handle\n");
-		goto err_pdr_alloc;
-	}
-
-	pds = pdr_add_lookup(ctrl->pdr, "avs/audio", "msm/adsp/audio_pd");
-	if (IS_ERR(pds) && PTR_ERR(pds) != -EALREADY) {
-		ret = dev_err_probe(dev, PTR_ERR(pds), "pdr add lookup failed\n");
-		goto err_pdr_lookup;
-	}
-
-	pr_info("DBGSLIM: PDR 注册完成，准备注册子驱动\n");
-	platform_driver_register(&qcom_slim_ngd_driver);
-	ret = of_qcom_slim_ngd_register(dev, ctrl);
-	pr_info("DBGSLIM: ctrl_probe 结束 ret=%d\n", ret);
-
-	if (force_up && !ret) {
-		pr_info("DBGSLIM: force_up 生效，2 秒后自己拉起来\n");
-		msleep(2000);
-		mutex_lock(&ctrl->ssr_lock);
-		ret = qcom_slim_ngd_enable(ctrl, true);
-		mutex_unlock(&ctrl->ssr_lock);
-		pr_info("DBGSLIM: force_up enable ret=%d\n", ret);
-	}
-	return ret;
-
-err_pdr_alloc:
-	qcom_unregister_ssr_notifier(ctrl->notifier, &ctrl->nb);
-
-err_pdr_lookup:
-	pdr_handle_release(ctrl->pdr);
-
-	return ret;
+	return of_qcom_slim_ngd_register(dev, ctrl);
 }
 
 static void qcom_slim_ngd_ctrl_remove(struct platform_device *pdev)
 {
-	platform_driver_unregister(&qcom_slim_ngd_driver);
-}
-
-static void qcom_slim_ngd_remove(struct platform_device *pdev)
-{
 	struct qcom_slim_ngd_ctrl *ctrl = platform_get_drvdata(pdev);
 
-	pm_runtime_disable(&pdev->dev);
-	pdr_handle_release(ctrl->pdr);
-	qcom_unregister_ssr_notifier(ctrl->notifier, &ctrl->nb);
-	qcom_slim_ngd_enable(ctrl, false);
-	qcom_slim_ngd_exit_dma(ctrl);
-	qcom_slim_ngd_qmi_svc_event_deinit(&ctrl->qmi);
-	if (ctrl->mwq)
-		destroy_workqueue(ctrl->mwq);
-
-	kfree(ctrl->ngd);
-	ctrl->ngd = NULL;
+	if (ctrl->ngd) {
+		platform_device_unregister(ctrl->ngd->pdev);
+		kfree(ctrl->ngd);
+		ctrl->ngd = NULL;
+	}
 }
 
 static int __maybe_unused qcom_slim_ngd_runtime_idle(struct device *dev)
@@ -1934,6 +1948,24 @@ static struct platform_driver qcom_slim_ngd_driver = {
 	},
 };
 
-module_platform_driver(qcom_slim_ngd_ctrl_driver);
+static struct platform_driver * const qcom_slim_ngd_drivers[] = {
+	&qcom_slim_ngd_driver,
+	&qcom_slim_ngd_ctrl_driver,
+};
+
+static int __init qcom_slim_ngd_init(void)
+{
+	return platform_register_drivers(qcom_slim_ngd_drivers,
+					 ARRAY_SIZE(qcom_slim_ngd_drivers));
+}
+module_init(qcom_slim_ngd_init);
+
+static void __exit qcom_slim_ngd_exit(void)
+{
+	platform_unregister_drivers(qcom_slim_ngd_drivers,
+				    ARRAY_SIZE(qcom_slim_ngd_drivers));
+}
+module_exit(qcom_slim_ngd_exit);
+
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Qualcomm SLIMBus NGD controller");

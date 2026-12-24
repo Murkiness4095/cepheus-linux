@@ -9,6 +9,7 @@
 #include <linux/module.h>
 #include <linux/completion.h>
 #include <linux/mod_devicetable.h>
+#include <linux/mutex.h>
 
 extern const struct bus_type slimbus_bus;
 
@@ -48,6 +49,8 @@ struct slim_controller;
  * @ctrl: slim controller instance.
  * @laddr: 1-byte Logical address of this device.
  * @is_laddr_valid: indicates if the laddr is valid or not
+ * @status_notified: whether the bound driver received the current UP status
+ * @status_lock: serializes status transitions and driver notifications
  * @stream_list: List of streams on this device
  * @stream_list_lock: lock to protect the stream list
  *
@@ -62,6 +65,8 @@ struct slim_device {
 	enum slim_device_status	status;
 	u8			laddr;
 	bool			is_laddr_valid;
+	bool			status_notified;
+	struct mutex		status_lock; /* Serializes status transitions and notifications. */
 	struct list_head	stream_list;
 	spinlock_t stream_list_lock;
 };

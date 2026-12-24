@@ -14,6 +14,7 @@
 #include <linux/etherdevice.h>
 #include <linux/acpi.h>
 #include <linux/of.h>
+#include <linux/property.h>
 #include <linux/bitfield.h>
 #include <linux/random.h>
 
@@ -4902,7 +4903,8 @@ static struct ieee80211_sta_vht_cap ath10k_create_vht_cap(struct ath10k *ar)
 	vht_cap.cap = ar->vht_cap_info;
 
 	/* Cepheus firmware fails station authentication on VHT160 vdevs. */
-	if (QCA_REV_WCN3990(ar) && of_machine_is_compatible("xiaomi,cepheus"))
+	if (QCA_REV_WCN3990(ar) &&
+	    device_property_read_bool(ar->dev, "qcom,cepheus"))
 		vht_cap.cap &= ~(IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK |
 				 IEEE80211_VHT_CAP_SHORT_GI_160 |
 				 IEEE80211_VHT_CAP_EXT_NSS_BW_MASK);

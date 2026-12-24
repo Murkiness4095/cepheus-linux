@@ -47,16 +47,28 @@ static void slim_device_update_status(struct slim_device *sbdev,
 {
 	struct slim_driver *sbdrv;
 
-	if (sbdev->status == status)
-		return;
+	mutex_lock(&sbdev->status_lock);
+	if (status != SLIM_DEVICE_STATUS_UP && sbdev->status == status)
+		goto unlock;
 
 	sbdev->status = status;
 	if (!sbdev->dev.driver)
-		return;
+		goto unlock;
+
+	if (status == SLIM_DEVICE_STATUS_UP) {
+		if (sbdev->status_notified)
+			goto unlock;
+		sbdev->status_notified = true;
+	} else {
+		sbdev->status_notified = false;
+	}
 
 	sbdrv = to_slim_driver(sbdev->dev.driver);
 	if (sbdrv->device_status)
-		sbdrv->device_status(sbdev, sbdev->status);
+		sbdrv->device_status(sbdev, status);
+
+unlock:
+	mutex_unlock(&sbdev->status_lock);
 }
 
 static int slim_device_alloc_laddr(struct slim_device *sbdev,
@@ -81,9 +93,7 @@ static int slim_device_probe(struct device *dev)
 	}
 
 	/* A newly bound driver needs its own notification even if already UP. */
-	sbdev->status = SLIM_DEVICE_STATUS_UP;
-	if (sbdrv->device_status)
-		sbdrv->device_status(sbdev, SLIM_DEVICE_STATUS_UP);
+	slim_device_update_status(sbdev, SLIM_DEVICE_STATUS_UP);
 
 	return 0;
 }
@@ -98,6 +108,10 @@ static void slim_device_remove(struct device *dev)
 		if (sbdrv->remove)
 			sbdrv->remove(sbdev);
 	}
+
+	mutex_lock(&sbdev->status_lock);
+	sbdev->status_notified = false;
+	mutex_unlock(&sbdev->status_lock);
 }
 
 static int slim_device_uevent(const struct device *dev, struct kobj_uevent_env *env)
@@ -168,6 +182,7 @@ static int slim_add_device(struct slim_controller *ctrl,
 	sbdev->ctrl = ctrl;
 	INIT_LIST_HEAD(&sbdev->stream_list);
 	spin_lock_init(&sbdev->stream_list_lock);
+	mutex_init(&sbdev->status_lock);
 	sbdev->dev.of_node = of_node_get(node);
 	sbdev->dev.fwnode = of_fwnode_handle(node);
 

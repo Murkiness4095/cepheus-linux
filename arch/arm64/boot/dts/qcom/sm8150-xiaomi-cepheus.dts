@@ -158,14 +158,14 @@
 			no-map;
 		};
 
-		ramoops@b0000000 {
+		ramoops@a1600000 {
 			compatible = "ramoops";
-			reg = <0x0 0xb0000000 0x0 0x400000>;
+			reg = <0x0 0xa1600000 0x0 0x800000>;
 			console-size = <0x200000>;
 			ecc-size = <0>;
 			ftrace-size = <0>;
 			pmsg-size = <0x200000>;
-			record-size = <0>;
+			record-size = <0x200000>;
 		};
 
 		/* Downstream dynamically allocates rmtfs_mem region using
